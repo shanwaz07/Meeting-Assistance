@@ -1,0 +1,7 @@
+# Speaker diarization — optional, large download (~2GB)
+# Install separately: pip install -r requirements-diarization.txt
+# Also requires HF_AUTH_TOKEN in .env (pyannote models are gated on HuggingFace)
+
+whisperx @ git+https://github.com/m-bain/whisperx.git
+torch>=2.0.0
+torchaudio>=2.0.0

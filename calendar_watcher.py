@@ -1,0 +1,329 @@
+"""
+Calendar Watcher — polls Google Calendar or Microsoft Graph for active meetings.
+
+Detects meetings that:
+  1. Are happening RIGHT NOW (with 2-hour lookback for in-progress meetings)
+  2. Contain a Teams or Zoom meeting link in the body/location
+
+Returns meeting metadata so the recorder knows when to start/stop.
+"""
+
+import re
+import logging
+from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Meeting:
+    """Represents a detected calendar meeting."""
+    id: str
+    title: str
+    start: datetime
+    end: datetime
+    platform: str  # "teams" | "zoom" | "unknown"
+    meeting_url: str = ""
+    attendees: list[str] = field(default_factory=list)
+    organizer: str = ""
+
+    @property
+    def is_active(self) -> bool:
+        now = datetime.now(timezone.utc)
+        return self.start <= now <= self.end
+
+    @property
+    def minutes_until_end(self) -> float:
+        now = datetime.now(timezone.utc)
+        return (self.end - now).total_seconds() / 60
+
+
+def detect_platform(text: str) -> tuple[str, str]:
+    """Detect meeting platform from text. Returns (platform, url)."""
+    from config import config
+
+    teams_match = re.search(config.TEAMS_PATTERN, text)
+    if teams_match:
+        return "teams", teams_match.group(0)
+
+    zoom_match = re.search(config.ZOOM_PATTERN, text)
+    if zoom_match:
+        return "zoom", zoom_match.group(0)
+
+    return "unknown", ""
+
+
+class GoogleCalendarWatcher:
+    """Watches Google Calendar for active meetings."""
+
+    SCOPES = ["https://www.googleapis.com/auth/calendar.readonly"]
+
+    def __init__(self):
+        self._creds = None
+        self.service = None
+        self._authenticate()
+
+    def _authenticate(self):
+        """Set up Google Calendar API client."""
+        import os
+        from google.oauth2.credentials import Credentials
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        from google.auth.transport.requests import Request
+        from googleapiclient.discovery import build
+
+        if os.path.exists("token.json"):
+            self._creds = Credentials.from_authorized_user_file("token.json", self.SCOPES)
+
+        if not self._creds or not self._creds.valid:
+            if self._creds and self._creds.expired and self._creds.refresh_token:
+                self._creds.refresh(Request())
+            else:
+                flow = InstalledAppFlow.from_client_secrets_file(
+                    "credentials.json", self.SCOPES
+                )
+                self._creds = flow.run_local_server(port=0)
+            with open("token.json", "w") as token:
+                token.write(self._creds.to_json())
+
+        self.service = build("calendar", "v3", credentials=self._creds)
+        logger.info("Google Calendar authenticated successfully")
+
+    def _refresh_credentials(self):
+        """Refresh Google credentials if expired. Tolerates transient network errors."""
+        if self._creds and not self._creds.valid:
+            from google.auth.transport.requests import Request
+            from googleapiclient.discovery import build
+
+            try:
+                if self._creds.expired and self._creds.refresh_token:
+                    self._creds.refresh(Request())
+                    with open("token.json", "w") as token:
+                        token.write(self._creds.to_json())
+                    self.service = build("calendar", "v3", credentials=self._creds)
+                    logger.info("Google Calendar token refreshed")
+                else:
+                    logger.warning("Google credentials expired and no refresh token — re-authenticating")
+                    self._authenticate()
+            except Exception as e:
+                logger.warning(f"Token refresh failed (will retry next poll): {e}")
+
+    def get_active_meetings(self) -> list[Meeting]:
+        """Fetch meetings happening right now."""
+        self._refresh_credentials()
+
+        now = datetime.now(timezone.utc)
+        # Look back 2 hours to catch meetings already in progress
+        time_min = (now - timedelta(hours=2)).isoformat()
+        time_max = (now + timedelta(minutes=5)).isoformat()
+
+        try:
+            events_result = (
+                self.service.events()
+                .list(
+                    calendarId="primary",
+                    timeMin=time_min,
+                    timeMax=time_max,
+                    singleEvents=True,
+                    orderBy="startTime",
+                )
+                .execute()
+            )
+        except Exception as e:
+            logger.error(f"Failed to fetch Google Calendar events: {e}")
+            return []
+
+        meetings = []
+        for event in events_result.get("items", []):
+            # Combine location + description to search for meeting links
+            searchable = " ".join(
+                filter(None, [
+                    event.get("location", ""),
+                    event.get("description", ""),
+                    event.get("hangoutLink", ""),
+                ])
+            )
+
+            platform, url = detect_platform(searchable)
+            if platform == "unknown":
+                continue  # Skip non-meeting events
+
+            start = datetime.fromisoformat(
+                event["start"].get("dateTime", event["start"].get("date"))
+            )
+            end = datetime.fromisoformat(
+                event["end"].get("dateTime", event["end"].get("date"))
+            )
+
+            attendees = [
+                a.get("email", "")
+                for a in event.get("attendees", [])
+                if not a.get("self", False)
+            ]
+
+            meetings.append(
+                Meeting(
+                    id=event["id"],
+                    title=event.get("summary", "Untitled Meeting"),
+                    start=start,
+                    end=end,
+                    platform=platform,
+                    meeting_url=url,
+                    attendees=attendees,
+                    organizer=event.get("organizer", {}).get("email", ""),
+                )
+            )
+
+        return [m for m in meetings if m.is_active]
+
+
+class MicrosoftCalendarWatcher:
+    """Watches Outlook/Teams calendar via Microsoft Graph API."""
+
+    def __init__(self):
+        self.access_token = None
+        self._authenticate()
+
+    def _authenticate(self):
+        """Authenticate with Microsoft Graph using MSAL."""
+        from msal import PublicClientApplication
+        from config import config
+
+        self.app = PublicClientApplication(
+            config.MS_CLIENT_ID,
+            authority=f"https://login.microsoftonline.com/{config.MS_TENANT_ID}",
+        )
+
+        scopes = ["Calendars.Read"]
+
+        # Try to get token from cache first
+        accounts = self.app.get_accounts()
+        if accounts:
+            result = self.app.acquire_token_silent(scopes, account=accounts[0])
+            if result and "access_token" in result:
+                self.access_token = result["access_token"]
+                logger.info("Microsoft Graph: using cached token")
+                return
+
+        # Interactive login
+        flow = self.app.initiate_device_flow(scopes=scopes)
+        if "user_code" not in flow:
+            raise Exception(f"Failed to create device flow: {flow}")
+
+        print(f"\n{'='*50}")
+        print(f"To sign in, visit: {flow['verification_uri']}")
+        print(f"Enter code: {flow['user_code']}")
+        print(f"{'='*50}\n")
+
+        result = self.app.acquire_token_by_device_flow(flow)
+        if "access_token" in result:
+            self.access_token = result["access_token"]
+            logger.info("Microsoft Graph authenticated successfully")
+        else:
+            raise Exception(f"Auth failed: {result.get('error_description', 'Unknown')}")
+
+    def _refresh_token(self):
+        """Refresh the access token if needed."""
+        accounts = self.app.get_accounts()
+        if accounts:
+            result = self.app.acquire_token_silent(
+                ["Calendars.Read"], account=accounts[0]
+            )
+            if result and "access_token" in result:
+                self.access_token = result["access_token"]
+                return
+
+        # Silent refresh failed — re-authenticate interactively
+        logger.warning("Microsoft token expired, re-authenticating...")
+        self._authenticate()
+
+    def get_active_meetings(self) -> list[Meeting]:
+        """Fetch meetings happening right now from Microsoft Graph."""
+        import requests
+
+        self._refresh_token()
+
+        now = datetime.now(timezone.utc)
+        time_min = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
+        time_max = (now + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
+
+        url = "https://graph.microsoft.com/v1.0/me/calendarview"
+        headers = {"Authorization": f"Bearer {self.access_token}"}
+        params = {
+            "startDateTime": time_min,
+            "endDateTime": time_max,
+            "$select": "subject,start,end,location,body,attendees,organizer,onlineMeeting",
+            "$orderby": "start/dateTime",
+        }
+
+        try:
+            response = requests.get(url, headers=headers, params=params)
+            response.raise_for_status()
+            data = response.json()
+        except Exception as e:
+            logger.error(f"Failed to fetch Microsoft Calendar events: {e}")
+            return []
+
+        meetings = []
+        for event in data.get("value", []):
+            # Check for online meeting link
+            searchable = " ".join(
+                filter(None, [
+                    event.get("location", {}).get("displayName", ""),
+                    event.get("body", {}).get("content", ""),
+                    (event.get("onlineMeeting") or {}).get("joinUrl", ""),
+                ])
+            )
+
+            platform, url = detect_platform(searchable)
+
+            # If there's an onlineMeeting joinUrl, it's likely Teams
+            online_meeting = event.get("onlineMeeting")
+            if online_meeting and online_meeting.get("joinUrl"):
+                if platform == "unknown":
+                    platform = "teams"
+                    url = online_meeting["joinUrl"]
+
+            if platform == "unknown":
+                continue
+
+            start = datetime.fromisoformat(
+                event["start"]["dateTime"].replace("Z", "+00:00")
+            )
+            end = datetime.fromisoformat(
+                event["end"]["dateTime"].replace("Z", "+00:00")
+            )
+
+            attendees = [
+                a.get("emailAddress", {}).get("address", "")
+                for a in event.get("attendees", [])
+            ]
+
+            meetings.append(
+                Meeting(
+                    id=event.get("id", ""),
+                    title=event.get("subject", "Untitled Meeting"),
+                    start=start,
+                    end=end,
+                    platform=platform,
+                    meeting_url=url,
+                    attendees=attendees,
+                    organizer=event.get("organizer", {})
+                    .get("emailAddress", {})
+                    .get("address", ""),
+                )
+            )
+
+        return [m for m in meetings if m.is_active]
+
+
+def create_watcher():
+    """Factory: create the right calendar watcher based on config."""
+    from config import config
+
+    if config.CALENDAR_PROVIDER == "google":
+        return GoogleCalendarWatcher()
+    elif config.CALENDAR_PROVIDER == "microsoft":
+        return MicrosoftCalendarWatcher()
+    else:
+        raise ValueError(f"Unknown calendar provider: {config.CALENDAR_PROVIDER}")

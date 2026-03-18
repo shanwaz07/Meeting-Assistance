@@ -1,0 +1,25 @@
+# Secrets
+.env
+credentials.json
+token.json
+
+# Auth cache
+*.msalcache
+__pycache__/
+*.pyc
+
+# Recordings & database
+recordings/
+*.db
+
+# Logs
+*.log
+
+# Auto-generated launchers
+meeting_agent_launcher.vbs
+meeting_agent_launcher.bat
+_task_schedule.xml
+
+# IDE
+.vscode/
+.idea/
