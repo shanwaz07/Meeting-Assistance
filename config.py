@@ -40,6 +40,10 @@ class Config:
     # Retention (days; 0 = keep forever)
     AUDIO_RETENTION_DAYS: int = int(os.getenv("AUDIO_RETENTION_DAYS", "7"))
 
+    # macOS audio capture (desktop pet / mac agent)
+    MAC_AUDIO_DEVICE: str = os.getenv("MAC_AUDIO_DEVICE", "")  # substring of input device name
+    ASSIST_CHUNK_DURATION: int = int(os.getenv("ASSIST_CHUNK_DURATION", "60"))  # short chunks → near-live transcript
+
     # Paths
     RECORDINGS_DIR: Path = Path(os.getenv("RECORDINGS_DIR", "./recordings"))
     TRANSCRIPTS_DIR: Path = Path(os.getenv("TRANSCRIPTS_DIR", "./transcripts"))

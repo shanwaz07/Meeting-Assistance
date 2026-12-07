@@ -51,6 +51,16 @@ logging.basicConfig(
 logger = logging.getLogger("meeting-agent")
 
 
+def create_recorder(output_dir, chunk_duration):
+    """Platform factory: WASAPI loopback on Windows, Core Audio on macOS."""
+    if sys.platform == "darwin":
+        from audio_recorder_mac import MacAudioRecorder
+        return MacAudioRecorder(output_dir=output_dir, chunk_duration=chunk_duration,
+                                device_name=config.MAC_AUDIO_DEVICE)
+    from audio_recorder import AudioRecorder
+    return AudioRecorder(output_dir=output_dir, chunk_duration=chunk_duration)
+
+
 class MeetingAgent:
     """Main orchestrator for the meeting recording pipeline."""
 
@@ -97,8 +107,7 @@ class MeetingAgent:
                 sys.exit(1)
 
             logger.info("Initializing audio recorder...")
-            from audio_recorder import AudioRecorder
-            self.recorder = AudioRecorder(
+            self.recorder = create_recorder(
                 output_dir=config.RECORDINGS_DIR,
                 chunk_duration=config.CHUNK_DURATION,
             )
@@ -398,9 +407,7 @@ def test_audio():
     """Test audio recording for 10 seconds."""
     logger.info("Testing audio recording (10 seconds)...")
 
-    from audio_recorder import AudioRecorder
-
-    recorder = AudioRecorder(
+    recorder = create_recorder(
         output_dir=config.RECORDINGS_DIR,
         chunk_duration=10,
     )

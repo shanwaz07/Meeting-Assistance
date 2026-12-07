@@ -231,6 +231,41 @@ python main.py --status           # Recent meetings + pipeline states + failures
 python main.py --retry-failed     # Resume incomplete/failed meetings
 ```
 
+## Desktop Pet (macOS)
+
+A floating desktop companion (navy + neon-blue character with headphones and a
+tiny MacBook) that fronts the whole pipeline:
+
+```bash
+python pet_app.py                   # run the pet
+python pet_app.py --install-app     # create ~/Applications/MeetingPet.app
+python pet_app.py --install-login   # start at login (LaunchAgent)
+python pet_app.py --uninstall-login # remove login item
+```
+
+- **Click the pet** → menu: Meeting Assistance (assist current call — asks for
+  consent first — start/stop/pause recording, status), Meeting Intelligence
+  (live transcript, latest summary, action items, decisions, history search),
+  Notion (open latest page, retry failed publishing, sync status), Agent
+  Controls (calendar monitoring on/off, pause agent, status, open project folder).
+- **Drag** to move; always-on-top toggle; hide for 5 minutes.
+- **States**: idle (breathing/blinking), listening/recording (headphones glow,
+  red pulse), transcribing (typing dots), processing (spinner), done (green
+  check), error (red X), paused (dimmed) — pipeline status visible at a glance.
+- **Live transcript**: assisted calls record in short chunks (default 60s);
+  each chunk is Whisper-transcribed the moment it's saved, so the transcript
+  window fills during the call. Stopping reuses those chunk transcripts — no
+  re-transcription — then summarizes (Orca Claude) and publishes to Notion.
+- **Audio on macOS** (`audio_recorder_mac.py`): records from the best input —
+  Teams' own "Microsoft Teams Audio" loopback device (both call sides),
+  BlackHole/aggregate if installed, else the microphone (headphone calls then
+  capture only your side — install BlackHole for full Zoom audio). Set
+  `MAC_AUDIO_DEVICE` to force a device. macOS asks for mic permission once.
+- One pet at a time (lockfile); works after restart (pipeline state in SQLite,
+  `--retry-failed` semantics built into the Notion menu).
+- Limitation: the pet floats above normal windows but not over fullscreen-Space
+  apps (macOS window-level restriction for Tk windows).
+
 ## Testing
 
 ```bash

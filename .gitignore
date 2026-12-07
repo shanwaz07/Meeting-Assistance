@@ -27,3 +27,6 @@ _task_schedule.xml
 
 # Virtualenv
 .venv/
+
+# Desktop pet
+.pet.lock

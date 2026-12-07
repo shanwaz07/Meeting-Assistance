@@ -20,3 +20,6 @@ mcp>=1.0.0
 
 # Utilities
 psutil>=5.9.0
+
+# macOS audio capture (desktop pet)
+sounddevice>=0.4.6; platform_system == "Darwin"

@@ -43,6 +43,8 @@ calendar_watcher → audio_recorder → transcriber (Whisper) → orca_summarize
 
 **Retry/recovery**: `MeetingAgent.process_stored_meeting(meeting_id)` is idempotent — each stage is skipped if its output is already stored, so `--retry-failed` resumes without re-transcribing or duplicating Notion pages. Transcripts are also written to `TRANSCRIPTS_DIR` files (the Orca agent reads them from there; argv is size-limited on Windows).
 
+**macOS desktop pet** (`pet_app.py`, tkinter/stdlib): floating always-on-top companion that runs the whole pipeline in-process (no sockets). Menu: assist/record/pause, live transcript window (short `ASSIST_CHUNK_DURATION` chunks transcribed as they land, timestamps re-stamped), summaries, action items, history search, Notion retry, calendar-monitor toggle. `audio_recorder_mac.py` (`MacAudioRecorder`, subclass of `AudioRecorder`) captures via sounddevice — prefers the "Microsoft Teams Audio" / BlackHole loopback device, falls back to the mic. `main.create_recorder()` is the platform factory. `pet_app.py --install-app` makes ~/Applications/MeetingPet.app; `--install-login` adds a LaunchAgent. Tests: `test_pet.py`. Pet shows on normal Spaces; it does not float over fullscreen apps.
+
 ## Key Data Types
 
 - `Meeting` dataclass (`calendar_watcher.py`) — calendar event with `is_active` property
