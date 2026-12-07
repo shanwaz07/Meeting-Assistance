@@ -19,7 +19,10 @@ Claude Desktop config:
 
 import json
 
-from mcp.server.fastmcp import FastMCP
+try:  # mcp >= 2.0 renamed FastMCP to MCPServer (same decorator API)
+    from mcp.server.mcpserver import MCPServer as FastMCP
+except ModuleNotFoundError:  # mcp 1.x
+    from mcp.server.fastmcp import FastMCP
 
 from config import config
 from meeting_store import MeetingStore
@@ -131,6 +134,86 @@ def update_action_item(item_id: int, status: str) -> str:
     if success:
         return f"Action item {item_id} updated to '{status}'."
     return f"Action item {item_id} not found."
+
+
+@mcp.tool()
+def get_transcript(meeting_id: str) -> str:
+    """Get the full transcript of a specific meeting.
+
+    Args:
+        meeting_id: The unique meeting identifier.
+    """
+    meeting = store.get_meeting(meeting_id)
+    if not meeting:
+        return f"No meeting found with ID: {meeting_id}"
+    return meeting.get("transcript") or "No transcript stored for this meeting."
+
+
+@mcp.tool()
+def get_summary(meeting_id: str) -> str:
+    """Get the structured summary of a specific meeting (no transcript).
+
+    Args:
+        meeting_id: The unique meeting identifier.
+    """
+    meeting = store.get_meeting(meeting_id)
+    if not meeting:
+        return f"No meeting found with ID: {meeting_id}"
+    meeting.pop("transcript", None)
+    return json.dumps(meeting, indent=2, default=str)
+
+
+@mcp.tool()
+def find_decisions(query: str, limit: int = 10) -> str:
+    """Search for decisions made in past meetings.
+
+    Args:
+        query: Keywords to search for within recorded decisions.
+        limit: Maximum number of meetings to return (default 10).
+    """
+    results = store.search_meetings(f'key_decisions : ({query})', limit=limit)
+    if not results:
+        return f"No decisions found matching '{query}'."
+    out = []
+    for r in results:
+        meeting = store.get_meeting(r["id"]) or {}
+        out.append({
+            "meeting_id": r["id"],
+            "title": r["title"],
+            "date": r["start_time"],
+            "key_decisions": meeting.get("key_decisions", []),
+        })
+    return json.dumps(out, indent=2, default=str)
+
+
+@mcp.tool()
+def list_unresolved_questions(limit: int = 20) -> str:
+    """List open/unresolved questions from recent meetings, newest first.
+
+    Args:
+        limit: Maximum number of meetings to include (default 20).
+    """
+    rows = store.get_unresolved_questions(limit=limit)
+    if not rows:
+        return "No unresolved questions recorded."
+    return json.dumps(rows, indent=2, default=str)
+
+
+@mcp.tool()
+def get_pipeline_status(limit: int = 15) -> str:
+    """Show recent meetings with their processing status (recorded, transcribed,
+    summarized, published, failed) and any errors.
+
+    Args:
+        limit: Maximum number of meetings to return (default 15).
+    """
+    meetings = store.list_meetings(limit=limit)
+    out = [{
+        "meeting_id": m["id"], "title": m["title"], "start_time": m["start_time"],
+        "status": m.get("status", ""), "error": m.get("error", ""),
+        "notion_url": m.get("notion_url", ""),
+    } for m in meetings]
+    return json.dumps(out, indent=2, default=str)
 
 
 def run_server():

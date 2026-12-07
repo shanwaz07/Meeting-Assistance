@@ -8,8 +8,9 @@ token.json
 __pycache__/
 *.pyc
 
-# Recordings & database
+# Recordings, transcripts & database (sensitive meeting content)
 recordings/
+transcripts/
 *.db
 
 # Logs
@@ -23,3 +24,6 @@ _task_schedule.xml
 # IDE
 .vscode/
 .idea/
+
+# Virtualenv
+.venv/

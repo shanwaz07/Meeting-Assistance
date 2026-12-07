@@ -76,9 +76,18 @@ class GoogleCalendarWatcher:
             self._creds = Credentials.from_authorized_user_file("token.json", self.SCOPES)
 
         if not self._creds or not self._creds.valid:
+            refreshed = False
             if self._creds and self._creds.expired and self._creds.refresh_token:
-                self._creds.refresh(Request())
-            else:
+                try:
+                    self._creds.refresh(Request())
+                    refreshed = True
+                except Exception as e:
+                    # Expired/revoked refresh token (e.g. OAuth app in "Testing"
+                    # mode: tokens die after 7 days). Fall through to the
+                    # interactive flow instead of crashing at startup.
+                    logger.warning(f"Google token refresh failed ({e}); starting interactive re-auth")
+            if not refreshed:
+                logger.info("Opening browser for Google sign-in (interactive; requires a visible session)")
                 flow = InstalledAppFlow.from_client_secrets_file(
                     "credentials.json", self.SCOPES
                 )
@@ -148,12 +157,14 @@ class GoogleCalendarWatcher:
             if platform == "unknown":
                 continue  # Skip non-meeting events
 
-            start = datetime.fromisoformat(
-                event["start"].get("dateTime", event["start"].get("date"))
-            )
-            end = datetime.fromisoformat(
-                event["end"].get("dateTime", event["end"].get("date"))
-            )
+            # Skip all-day events (date only, no dateTime): they have no
+            # timezone and would crash the aware/naive datetime comparison
+            # in Meeting.is_active.
+            if "dateTime" not in event["start"] or "dateTime" not in event["end"]:
+                continue
+
+            start = datetime.fromisoformat(event["start"]["dateTime"])
+            end = datetime.fromisoformat(event["end"]["dateTime"])
 
             attendees = [
                 a.get("email", "")
@@ -244,7 +255,9 @@ class MicrosoftCalendarWatcher:
         self._refresh_token()
 
         now = datetime.now(timezone.utc)
-        time_min = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
+        # Look back 2 hours to catch meetings already in progress when the
+        # agent starts (parity with the Google watcher).
+        time_min = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
         time_max = (now + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
 
         url = "https://graph.microsoft.com/v1.0/me/calendarview"

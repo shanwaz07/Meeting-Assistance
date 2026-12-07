@@ -5,18 +5,24 @@ Runs as a background daemon that:
   1. Polls your calendar for active meetings (Teams/Zoom)
   2. Records system audio via WASAPI loopback (invisible — no bot!)
   3. Transcribes with OpenAI Whisper
-  4. Summarizes with GPT
-  5. Pushes structured notes + action items to Notion
+  4. Summarizes with the Claude agent in the Orca harness (or GPT fallback)
+  5. Saves everything to local SQLite, then pushes notes to Notion
+
+Each stage persists its output before the next runs, so failures can be
+retried from the last good stage without re-recording or re-transcribing.
 
 Usage:
   python main.py                    # Run the agent
   python main.py --test-audio       # Test audio recording (10 seconds)
   python main.py --test-notion      # Test Notion connection
+  python main.py --status           # Show recent meetings + pipeline states
+  python main.py --retry-failed     # Resume incomplete/failed meetings
   python main.py --install-service  # Auto-start on login (silent, always-on)
   python main.py --mcp-server       # Launch MCP server (stdio mode)
 """
 
 import argparse
+import io
 import logging
 import sys
 import time
@@ -25,16 +31,22 @@ from pathlib import Path
 
 from config import config
 
-# Set up logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
+# Set up logging — stdout may be absent when launched hidden (pythonw/VBS)
+_handlers: list[logging.Handler] = [logging.FileHandler("meeting_agent.log", encoding="utf-8")]
+try:
+    _handlers.insert(
+        0,
         logging.StreamHandler(
             open(sys.stdout.fileno(), mode="w", encoding="utf-8", closefd=False)
         ),
-        logging.FileHandler("meeting_agent.log", encoding="utf-8"),
-    ],
+    )
+except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+    pass  # no usable console; file logging only
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=_handlers,
 )
 logger = logging.getLogger("meeting-agent")
 
@@ -52,8 +64,9 @@ class MeetingAgent:
         self.active_meeting = None
         self._processed_meetings: set[str] = set()
 
-    def initialize(self):
-        """Initialize all components."""
+    def initialize(self, processing_only: bool = False):
+        """Initialize components. processing_only skips calendar + recorder
+        (used by --retry-failed, which only needs the processing pipeline)."""
         logger.info("=" * 60)
         logger.info("  Invisible Meeting Agent — Starting Up")
         logger.info("=" * 60)
@@ -66,20 +79,29 @@ class MeetingAgent:
             logger.error("Please check your .env file. See .env.example for reference.")
             sys.exit(1)
 
-        # Create recordings directory
         config.RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+        config.TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
 
-        # Initialize components
-        logger.info("Initializing calendar watcher...")
-        from calendar_watcher import create_watcher
-        self.calendar = create_watcher()
+        if not processing_only:
+            logger.info("Initializing calendar watcher...")
+            from calendar_watcher import create_watcher
+            try:
+                self.calendar = create_watcher()
+            except Exception:
+                # Previously this failed silently (traceback went to a hidden
+                # console); log it so startup failures are diagnosable.
+                logger.exception(
+                    "Calendar watcher failed to initialize. If this is an expired/"
+                    "revoked Google token, delete token.json and re-run interactively."
+                )
+                sys.exit(1)
 
-        logger.info("Initializing audio recorder...")
-        from audio_recorder import AudioRecorder
-        self.recorder = AudioRecorder(
-            output_dir=config.RECORDINGS_DIR,
-            chunk_duration=config.CHUNK_DURATION,
-        )
+            logger.info("Initializing audio recorder...")
+            from audio_recorder import AudioRecorder
+            self.recorder = AudioRecorder(
+                output_dir=config.RECORDINGS_DIR,
+                chunk_duration=config.CHUNK_DURATION,
+            )
 
         logger.info("Initializing transcriber + summarizer...")
         from transcriber import Transcriber, Summarizer
@@ -89,7 +111,18 @@ class MeetingAgent:
             self.transcriber = DiarizingTranscriber()
         else:
             self.transcriber = Transcriber()
-        self.summarizer = Summarizer()
+
+        if config.SUMMARIZER == "orca":
+            try:
+                from orca_summarizer import OrcaSummarizer
+                self.summarizer = OrcaSummarizer()
+                logger.info("Summarizer: Claude via Orca harness (no API key)")
+            except Exception as e:
+                logger.warning(f"Orca summarizer unavailable ({e}); falling back to OpenAI GPT")
+                self.summarizer = Summarizer()
+        else:
+            self.summarizer = Summarizer()
+            logger.info(f"Summarizer: OpenAI {config.GPT_MODEL}")
 
         logger.info("Initializing Notion pusher...")
         from notion_pusher import NotionPusher
@@ -100,65 +133,154 @@ class MeetingAgent:
         self.store = MeetingStore(db_path=str(config.DB_PATH))
 
         logger.info("All components initialized successfully!")
-        logger.info(f"Calendar provider: {config.CALENDAR_PROVIDER}")
-        logger.info(f"Poll interval: {config.POLL_INTERVAL}s")
-        logger.info(f"Recordings dir: {config.RECORDINGS_DIR.absolute()}")
+        if not processing_only:
+            logger.info(f"Calendar provider: {config.CALENDAR_PROVIDER}")
+            logger.info(f"Poll interval: {config.POLL_INTERVAL}s")
+            logger.info(f"Recordings dir: {config.RECORDINGS_DIR.absolute()}")
         logger.info("")
 
     def _process_recording(self, meeting):
-        """Process a completed recording: transcribe → summarize → push to Notion."""
+        """Process a completed recording. Audio → transcript is done here;
+        summarize + publish run from stored state so they are retryable."""
         logger.info(f"Processing meeting: {meeting.title}")
 
-        # 1. Get recorded files
         audio_files = self.recorder.recorded_files
         if not audio_files:
             logger.warning("No audio files recorded!")
             return
 
-        # 2. Optionally merge chunks into one file
+        # Persist the meeting row first: from here on, every stage output is
+        # stored before the next stage runs.
+        self.store.upsert_meeting(meeting, status="recorded", audio_files=audio_files)
+
         merged = self.recorder.merge_chunks()
 
-        # 3. Transcribe
         logger.info("Step 1/3: Transcribing audio...")
-        if merged:
-            transcript = self.transcriber.transcribe_file(merged)
-        else:
-            transcript = self.transcriber.transcribe_meeting(audio_files)
+        self.store.set_status(meeting.id, "transcribing")
+        try:
+            if merged:
+                transcript = self.transcriber.transcribe_file(merged)
+            else:
+                transcript = self.transcriber.transcribe_meeting(audio_files)
+        except Exception as e:
+            self.store.set_status(meeting.id, "failed", f"transcription: {e}")
+            return
 
         if not transcript.strip():
-            logger.warning("Transcript is empty — was there audio playing?")
+            self.store.set_status(meeting.id, "failed",
+                                  "empty transcript — was there audio playing?")
             return
 
         logger.info(f"Transcript length: {len(transcript)} characters")
+        transcript_path = self._save_transcript_file(meeting.id, transcript)
+        self.store.set_transcript(meeting.id, transcript, str(transcript_path))
 
-        # 4. Summarize
-        logger.info("Step 2/3: Generating summary...")
-        summary = self.summarizer.summarize(transcript, meeting.title)
+        self.process_stored_meeting(meeting.id)
+        self._cleanup_old_audio()
 
-        # 5. Push to Notion
-        logger.info("Step 3/3: Pushing to Notion...")
-        page_url = self.notion.push_meeting(
-            summary=summary,
-            platform=meeting.platform,
-            meeting_date=meeting.start,
-            attendees=meeting.attendees,
-        )
+    def process_stored_meeting(self, meeting_id: str) -> bool:
+        """Summarize + publish a meeting from its stored state. Idempotent:
+        completed stages are skipped, so this is safe to call for retries.
+        Returns True when the meeting reached 'published'."""
+        import json as _json
+        from datetime import datetime as _dt
+        from orca_summarizer import summary_from_dict
 
-        if page_url:
-            logger.info(f"✓ Meeting notes pushed to Notion: {page_url}")
+        row = self.store.get_meeting(meeting_id)
+        if not row:
+            logger.error(f"No stored meeting with id {meeting_id}")
+            return False
+
+        transcript = row.get("transcript") or ""
+        if not transcript.strip():
+            # Try to recover from the saved transcript file or audio files
+            tpath = row.get("transcript_path") or ""
+            if tpath and Path(tpath).exists():
+                transcript = Path(tpath).read_text(encoding="utf-8")
+                self.store.set_transcript(meeting_id, transcript, tpath)
+            else:
+                files = [Path(f) for f in row.get("audio_files", []) if Path(f).exists()]
+                if not files:
+                    self.store.set_status(meeting_id, "failed",
+                                          "no transcript and no audio files on disk")
+                    return False
+                self.store.set_status(meeting_id, "transcribing")
+                try:
+                    transcript = self.transcriber.transcribe_meeting(files)
+                except Exception as e:
+                    self.store.set_status(meeting_id, "failed", f"transcription: {e}")
+                    return False
+                if not transcript.strip():
+                    self.store.set_status(meeting_id, "failed", "empty transcript")
+                    return False
+                tpath = self._save_transcript_file(meeting_id, transcript)
+                self.store.set_transcript(meeting_id, transcript, str(tpath))
+
+        # Summarize (skip if already done)
+        if row.get("summary_json"):
+            summary = summary_from_dict(_json.loads(row["summary_json"]), transcript=transcript)
         else:
-            logger.error("✗ Failed to push to Notion")
+            logger.info("Step 2/3: Generating summary...")
+            self.store.set_status(meeting_id, "summarizing")
+            try:
+                summary = self.summarizer.summarize(
+                    transcript, row["title"],
+                    transcript_path=row.get("transcript_path") or None,
+                )
+            except Exception as e:
+                self.store.set_status(meeting_id, "failed", f"summarization: {e}")
+                return False
+            self.store.save_summary(meeting_id, summary)
 
-        # 6. Save to local database
-        try:
-            if self.store:
-                self.store.save_meeting(meeting, summary, notion_url=page_url or "")
-                logger.info("✓ Meeting saved to local database")
-        except Exception as e:
-            logger.error(f"Failed to save to local DB (non-critical): {e}")
+        # Publish to Notion (skip if already done). A Notion failure never
+        # loses data: everything is already in SQLite.
+        if not row.get("notion_url"):
+            logger.info("Step 3/3: Pushing to Notion...")
+            self.store.set_status(meeting_id, "publishing")
+            try:
+                meeting_date = _dt.fromisoformat(row["start_time"])
+            except (ValueError, KeyError):
+                meeting_date = None
+            page_url = self.notion.push_meeting(
+                summary=summary,
+                platform=row.get("platform", "unknown"),
+                meeting_date=meeting_date,
+                attendees=row.get("attendees") or [],
+            )
+            if page_url:
+                self.store.set_notion_url(meeting_id, page_url)
+                logger.info(f"✓ Meeting notes pushed to Notion: {page_url}")
+            else:
+                self.store.set_status(meeting_id, "failed",
+                                      "notion publish failed (summary saved locally; "
+                                      "run --retry-failed)")
+                return False
 
-        logger.info(f"Processing complete for: {meeting.title}")
+        logger.info(f"Processing complete for: {row['title']}")
         logger.info("-" * 40)
+        return True
+
+    @staticmethod
+    def _save_transcript_file(meeting_id: str, transcript: str) -> Path:
+        config.TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+        safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in meeting_id)[:80]
+        path = config.TRANSCRIPTS_DIR / f"{safe_id}.txt"
+        path.write_text(transcript, encoding="utf-8")
+        return path
+
+    def _cleanup_old_audio(self):
+        """Delete recordings older than AUDIO_RETENTION_DAYS (0 = keep forever)."""
+        days = config.AUDIO_RETENTION_DAYS
+        if days <= 0:
+            return
+        cutoff = time.time() - days * 86400
+        for wav in config.RECORDINGS_DIR.glob("*.wav"):
+            try:
+                if wav.stat().st_mtime < cutoff:
+                    wav.unlink()
+                    logger.info(f"Retention: deleted old recording {wav.name}")
+            except OSError:
+                pass
 
     def _check_meeting_app_running(self) -> bool:
         """Check if Teams or Zoom is actively in a call (process-level check)."""
@@ -178,6 +300,52 @@ class MeetingAgent:
             pass
         return True  # Default to True if we can't check
 
+    def _tick(self, meetings):
+        """One iteration of the polling loop (factored out for testability).
+
+        IMPORTANT: the "process finished recording" check must come before
+        the "start recording" branch. If the recorder auto-stopped (silence)
+        while the meeting is still on the calendar, starting a new recording
+        would reset recorded_files and orphan the captured audio.
+        """
+        if self.active_meeting and not self.recorder.is_recording:
+            # Recorder stopped on its own (silence detection)
+            logger.info("Recording stopped (silence detected). Processing...")
+            self._processed_meetings.add(self.active_meeting.id)
+            self._process_recording(self.active_meeting)
+            self.active_meeting = None
+
+        elif meetings and not self.recorder.is_recording:
+            meeting = meetings[0]  # Take the first active meeting
+
+            if meeting.id in self._processed_meetings:
+                # Already processed this meeting
+                pass
+            else:
+                logger.info(f"🎙 Meeting detected: {meeting.title}")
+                logger.info(f"  Platform: {meeting.platform}")
+                logger.info(f"  Ends at: {meeting.end}")
+                logger.info(f"  Attendees: {', '.join(meeting.attendees[:5])}")
+
+                self.active_meeting = meeting
+                self.recorder.start(meeting_id=meeting.id)
+
+        elif self.recorder.is_recording and self.active_meeting:
+            # Check if meeting should end
+            meeting_over = not self.active_meeting.is_active
+            app_closed = not self._check_meeting_app_running()
+
+            if meeting_over or app_closed:
+                reason = "calendar end time" if meeting_over else "app closed"
+                logger.info(f"Meeting ended ({reason}). Stopping recording...")
+
+                self.recorder.stop()
+                self._processed_meetings.add(self.active_meeting.id)
+
+                # Process the recording
+                self._process_recording(self.active_meeting)
+                self.active_meeting = None
+
     def run_loop(self):
         """Main polling loop."""
         logger.info("Agent is running. Checking calendar...")
@@ -186,51 +354,7 @@ class MeetingAgent:
         try:
             while True:
                 try:
-                    # Check for active meetings
-                    meetings = self.calendar.get_active_meetings()
-
-                    if meetings and not self.recorder.is_recording:
-                        meeting = meetings[0]  # Take the first active meeting
-
-                        if meeting.id in self._processed_meetings:
-                            # Already processed this meeting
-                            pass
-                        else:
-                            logger.info(f"🎙 Meeting detected: {meeting.title}")
-                            logger.info(f"  Platform: {meeting.platform}")
-                            logger.info(f"  Ends at: {meeting.end}")
-                            logger.info(f"  Attendees: {', '.join(meeting.attendees[:5])}")
-
-                            self.active_meeting = meeting
-                            self.recorder.start(meeting_id=meeting.id)
-
-                    elif self.active_meeting and not self.recorder.is_recording:
-                        # Recorder stopped on its own (silence detection)
-                        logger.info("Recording stopped (silence detected). Processing...")
-                        self._processed_meetings.add(self.active_meeting.id)
-                        self._process_recording(self.active_meeting)
-                        self.active_meeting = None
-
-                    elif self.recorder.is_recording and self.active_meeting:
-                        # Check if meeting should end
-                        meeting_over = not self.active_meeting.is_active
-                        app_closed = not self._check_meeting_app_running()
-
-                        if meeting_over or app_closed:
-                            reason = "calendar end time" if meeting_over else "app closed"
-                            logger.info(f"Meeting ended ({reason}). Stopping recording...")
-
-                            self.recorder.stop()
-                            self._processed_meetings.add(self.active_meeting.id)
-
-                            # Process the recording
-                            self._process_recording(self.active_meeting)
-                            self.active_meeting = None
-
-                    elif not meetings and not self.recorder.is_recording:
-                        # No active meetings, just waiting
-                        pass
-
+                    self._tick(self.calendar.get_active_meetings())
                 except Exception as e:
                     logger.error(f"Error in main loop: {e}", exc_info=True)
 
@@ -434,6 +558,50 @@ def uninstall_service():
     logger.info("Meeting Agent will no longer auto-start.")
 
 
+def show_status():
+    """Print recent meetings and their pipeline states."""
+    from meeting_store import MeetingStore
+
+    store = MeetingStore(db_path=str(config.DB_PATH))
+    meetings = store.list_meetings(limit=15)
+    if not meetings:
+        print("No meetings recorded yet.")
+        return
+
+    print(f"{'When':<18} {'Status':<14} {'Title':<40} Notion/Error")
+    print("-" * 100)
+    for m in meetings:
+        when = (m.get("start_time") or "")[:16]
+        status = m.get("status") or "?"
+        title = (m.get("title") or "")[:38]
+        tail = m.get("notion_url") or m.get("error") or ""
+        print(f"{when:<18} {status:<14} {title:<40} {tail[:60]}")
+
+    incomplete = [m for m in meetings if m.get("status") not in ("published", "", None)]
+    if incomplete:
+        print(f"\n{len(incomplete)} meeting(s) incomplete — run: python main.py --retry-failed")
+    store.close()
+
+
+def retry_failed():
+    """Resume all incomplete/failed meetings from their last good stage."""
+    agent = MeetingAgent()
+    agent.initialize(processing_only=True)
+
+    incomplete = agent.store.get_incomplete()
+    if not incomplete:
+        logger.info("Nothing to retry — all meetings are published.")
+        return
+
+    logger.info(f"Retrying {len(incomplete)} incomplete meeting(s)...")
+    ok = 0
+    for row in incomplete:
+        logger.info(f"Retrying: {row['title']} (status: {row['status']})")
+        if agent.process_stored_meeting(row["id"]):
+            ok += 1
+    logger.info(f"Retry finished: {ok}/{len(incomplete)} now published.")
+
+
 def backfill_db():
     """Import existing Notion meeting pages into the local SQLite database."""
     from meeting_store import MeetingStore
@@ -511,7 +679,17 @@ def main():
     parser.add_argument("--uninstall-service", action="store_true", help="Remove the always-on scheduled task")
     parser.add_argument("--mcp-server", action="store_true", help="Launch MCP server (stdio mode)")
     parser.add_argument("--backfill-db", action="store_true", help="Import existing Notion pages into local SQLite")
+    parser.add_argument("--status", action="store_true", help="Show recent meetings and pipeline states")
+    parser.add_argument("--retry-failed", action="store_true", help="Resume incomplete/failed meetings")
     args = parser.parse_args()
+
+    if args.status:
+        show_status()
+        return
+
+    if args.retry_failed:
+        retry_failed()
+        return
 
     if args.test_audio:
         test_audio()

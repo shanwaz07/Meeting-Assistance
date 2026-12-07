@@ -115,6 +115,65 @@ class NotionPusher:
                     },
                 })
 
+        # --- Risks and Blockers ---
+        if summary.risks_and_blockers:
+            blocks.append({
+                "object": "block",
+                "type": "heading_2",
+                "heading_2": {"rich_text": self._build_rich_text("Risks and blockers")},
+            })
+            for risk in summary.risks_and_blockers:
+                blocks.append({
+                    "object": "block",
+                    "type": "bulleted_list_item",
+                    "bulleted_list_item": {"rich_text": self._build_rich_text(risk)},
+                })
+
+        # --- Unresolved Questions ---
+        if summary.unresolved_questions:
+            blocks.append({
+                "object": "block",
+                "type": "heading_2",
+                "heading_2": {"rich_text": self._build_rich_text("Unresolved questions")},
+            })
+            for q in summary.unresolved_questions:
+                blocks.append({
+                    "object": "block",
+                    "type": "bulleted_list_item",
+                    "bulleted_list_item": {"rich_text": self._build_rich_text(q)},
+                })
+
+        # --- Discussion Topics (detailed) ---
+        if summary.discussion_topics:
+            blocks.append({
+                "object": "block",
+                "type": "heading_2",
+                "heading_2": {"rich_text": self._build_rich_text("Discussion topics")},
+            })
+            for t in summary.discussion_topics:
+                topic = t.get("topic", "")
+                details = t.get("details", "")
+                label = f"{topic}: {details}" if details else topic
+                blocks.append({
+                    "object": "block",
+                    "type": "bulleted_list_item",
+                    "bulleted_list_item": {"rich_text": self._build_rich_text(label)},
+                })
+
+        # --- Follow-up steps ---
+        if summary.follow_up:
+            blocks.append({
+                "object": "block",
+                "type": "heading_2",
+                "heading_2": {"rich_text": self._build_rich_text("Follow-up")},
+            })
+            for step in summary.follow_up:
+                blocks.append({
+                    "object": "block",
+                    "type": "bulleted_list_item",
+                    "bulleted_list_item": {"rich_text": self._build_rich_text(step)},
+                })
+
         # --- Topics ---
         if summary.topics_discussed:
             blocks.append({

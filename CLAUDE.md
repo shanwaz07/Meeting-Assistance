@@ -4,66 +4,82 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Invisible Meeting Agent — a bot-free, local meeting recorder for Windows. It polls your calendar for active Teams/Zoom meetings, records system audio via Windows WASAPI loopback (no bot joins the call), transcribes with OpenAI Whisper, summarizes with GPT-4o, and pushes structured notes to a Notion database.
+Meeting Intelligence Agent (Orca Bot) — a bot-free, local meeting recorder for Windows. It polls your calendar for active Teams/Zoom meetings, records system audio via Windows WASAPI loopback (no bot joins the call), transcribes with OpenAI Whisper, summarizes with the Claude agent inside the Orca IDE harness (no API key for summarization; GPT fallback), stores everything in SQLite (FTS5), pushes structured notes to Notion, and exposes meeting history to AI agents through an MCP server.
 
 ## Commands
 
 ```bash
-pip install -r requirements.txt    # Install dependencies
-python main.py                     # Run the agent (main loop)
-python main.py --test-audio        # Test audio recording (10 seconds)
-python main.py --test-notion       # Test Notion connection
-python main.py --install-startup   # Add to Windows startup folder
+pip install -r requirements.txt     # Install dependencies (pyaudiowpatch is Windows-only, gated by marker)
+python main.py                      # Run the agent (main loop)
+python main.py --test-audio         # Test audio recording (10 seconds; Windows only)
+python main.py --test-notion        # Test Notion connection (creates a real [TEST] page)
+python main.py --status             # Recent meetings + pipeline states + errors
+python main.py --retry-failed      # Resume incomplete/failed meetings from last good stage
+python main.py --mcp-server        # Launch MCP server (stdio)
+python main.py --backfill-db       # Import Notion pages into local SQLite
+python main.py --install-service   # Windows auto-start (Task Scheduler / Startup VBS)
+python -m unittest test_agent -v   # Run tests (14; external services mocked, run anywhere)
 ```
 
-No test suite or linter is configured. Logs go to both stdout and `meeting_agent.log`.
+Logs go to stdout (when a console exists) and `meeting_agent.log`.
 
 ## Architecture
 
 ```
-Calendar Watcher → Audio Recorder → Transcriber → Summarizer → Notion Pusher
+calendar_watcher → audio_recorder → transcriber (Whisper) → orca_summarizer (Claude) → meeting_store (SQLite) + notion_pusher
+                                                                                              ↑
+                                                                                    mcp_server (reads DB only)
 ```
 
 **Pipeline flow** (orchestrated by `MeetingAgent` in `main.py`):
-1. `calendar_watcher.py` — Polls Google Calendar or Microsoft Graph API every 60s for events with Teams/Zoom links happening now. Factory function `create_watcher()` returns the right provider based on `CALENDAR_PROVIDER` env var.
-2. `audio_recorder.py` — Records system audio via `pyaudiowpatch` WASAPI loopback in a background thread. Saves WAV chunks (default 5 min). Detects 30s continuous silence to auto-stop. **Windows-only.**
-3. `transcriber.py` — Two classes: `Transcriber` sends audio to Whisper API (auto-splits files >25MB), `Summarizer` sends transcript to GPT-4o with a structured JSON prompt and returns a `MeetingSummary` dataclass.
-4. `notion_pusher.py` — Creates a Notion database page with summary, key decisions, action items (as to-do blocks), topics, and full transcript in a collapsed toggle. Falls back to minimal properties if the database schema doesn't match.
-5. `config.py` — Singleton `Config` class that loads all settings from `.env` via `python-dotenv`. All configuration is environment-driven.
+1. `calendar_watcher.py` — Polls Google Calendar or Microsoft Graph every 60s for events with Teams/Zoom links happening now (both providers use a 2-hour lookback). Factory `create_watcher()` picks the provider from `CALENDAR_PROVIDER`.
+2. `audio_recorder.py` — Records system audio via `pyaudiowpatch` WASAPI loopback in a background thread. WAV chunks (default 5 min); 30s continuous silence auto-stops. **Windows-only.**
+3. `transcriber.py` — `Transcriber` (Whisper API, auto-splits >25MB files), `DiarizingTranscriber` (optional WhisperX), and `Summarizer` (OpenAI GPT fallback). `MeetingSummary` dataclass is the shared summary type.
+4. `orca_summarizer.py` — Default summarizer. Shells out to the Orca CLI: `orca agent launch --agent claude --prompt … --json` (prompt points at the transcript file), polls `orca agent read orca_session_id:<id> --json` until `state == "done"`, then parses + schema-validates the JSON reply (`validate_summary_dict`). Requires the Orca app running; `main.initialize()` falls back to GPT if unavailable.
+5. `meeting_store.py` — SQLite + FTS5. Pipeline states persisted per stage: `recorded → transcribing → transcribed → summarizing → summarized → publishing → published | failed` (+ `error` text). FTS index is maintained by triggers (never write `meetings_fts` manually). All writes use UPSERT, not `INSERT OR REPLACE` (stable rowids for FTS).
+6. `notion_pusher.py` — Creates a Notion page: summary, decisions, action items (to-dos), risks/blockers, unresolved questions, discussion topics, follow-up, transcript in a collapsed toggle. Falls back to minimal properties on schema mismatch.
+7. `mcp_server.py` — FastMCP stdio server, 11 tools, reads only the local DB (no LLM calls). Import shim supports both `mcp` 1.x (`fastmcp`) and 2.x (`mcpserver`).
+8. `config.py` — Singleton `Config` from `.env` via `python-dotenv`.
+
+**Retry/recovery**: `MeetingAgent.process_stored_meeting(meeting_id)` is idempotent — each stage is skipped if its output is already stored, so `--retry-failed` resumes without re-transcribing or duplicating Notion pages. Transcripts are also written to `TRANSCRIPTS_DIR` files (the Orca agent reads them from there; argv is size-limited on Windows).
 
 ## Key Data Types
 
 - `Meeting` dataclass (`calendar_watcher.py`) — calendar event with `is_active` property
-- `MeetingSummary` dataclass (`transcriber.py`) — structured GPT output (title, summary, action_items, key_decisions, etc.)
+- `MeetingSummary` dataclass (`transcriber.py`) — structured output: title, summary, key_decisions, action_items ({task, owner, due, priority, status}), discussion_topics, risks_and_blockers, unresolved_questions, follow_up, attendees_mentioned, topics_discussed, sentiment, key_quotes
 
 ## Important Constraints
 
-- Audio capture uses `pyaudiowpatch` which only works on Windows (WASAPI loopback)
-- Whisper API has a 25MB file size limit; `Transcriber._transcribe_large_file()` handles splitting via `_transcribe_single()` to avoid recursion
-- Notion rich text blocks have a 2000-char limit; transcript is chunked accordingly
-- Notion pages limited to 100 children blocks in a toggle
-- GPT summarization truncates transcripts at 120,000 characters
-- Microsoft Graph auth uses device flow (interactive on first run), then caches tokens via MSAL; `_refresh_token()` falls back to interactive re-auth if silent refresh fails
-- Google Calendar auth uses OAuth2 with `credentials.json` / `token.json` files in the project root; `_refresh_credentials()` is called before every API request to handle token expiry during long sessions
-- Google Calendar lookback window is 2 hours (catches meetings already in progress when agent starts)
-- `MeetingAgent._processed_meetings` set prevents re-recording a meeting within the same session
-- When silence auto-stop triggers, the main loop detects `active_meeting` set but `is_recording` false, then processes and marks the meeting as done (prevents re-recording loop)
+- Audio capture (`pyaudiowpatch`) only works on Windows; the dependency has a `platform_system == "Windows"` marker so installs/tests work on macOS/Linux
+- In `MeetingAgent._tick`, the "active_meeting and not recording → process" branch MUST stay before the "start recording" branch: silence auto-stop with the meeting still on the calendar would otherwise restart recording and wipe `recorded_files` (this caused real data loss; regression test in `test_agent.py`)
+- Whisper API has a 25MB limit; `Transcriber._transcribe_large_file()` splits via `_transcribe_single()` to avoid recursion
+- Orca summarization transcripts are passed by file path, never argv (Windows ~32KB argv cap)
+- Validate Orca agent output with `validate_summary_dict` before saving; reject on schema violations
+- Notion rich text blocks: 2000-char limit (transcript chunked); toggles: 100 children max
+- GPT fallback truncates transcripts at 120,000 characters
+- Microsoft Graph auth: MSAL device flow, cached tokens; Google: OAuth2 `credentials.json`/`token.json`, refresh failures fall back to interactive re-auth (never crash silently — startup used to die unlogged here)
+- Logging must not assume a console exists (`--install-service` runs hidden; stdout handler is optional)
 - `AudioRecorder.is_recording` is a thread-safe property guarded by `threading.Lock`
-- Notion push retries with minimal properties (title only) if the full property set fails due to schema mismatch
+- `AUDIO_RETENTION_DAYS` (default 7) deletes old WAVs after processing; 0 disables
 
 ## Security
 
-- `.gitignore` excludes `.env`, `credentials.json`, `token.json`, recordings, and logs
-- Never commit secrets; all API keys are loaded from `.env` via `python-dotenv`
-- Google OAuth `credentials.json` and `token.json` must stay in the project root but must not be shared or synced to public repos
+- `.gitignore` excludes `.env`, `credentials.json`, `token.json`, recordings, transcripts, DBs, and logs — all contain secrets or sensitive meeting content
+- Never commit secrets; all API keys load from `.env`
+- Only transcripts go to external services (OpenAI for transcription); summarization stays on-machine via Orca; audio never leaves except to Whisper
+- Recording may require consent under local law/org policy (see README "Legal Note")
 
 ## Required Environment Variables (`.env`)
 
 | Variable | Required | Default | Notes |
 |----------|----------|---------|-------|
-| `OPENAI_API_KEY` | Yes | — | Whisper + GPT-4o |
+| `OPENAI_API_KEY` | Yes | — | Whisper (+ GPT fallback) |
 | `NOTION_TOKEN` | Yes | — | Notion integration token |
 | `NOTION_DATABASE_ID` | Yes | — | 32-char hex from database URL |
+| `SUMMARIZER` | No | `orca` | `orca` (Claude via Orca harness) or `openai` |
+| `ORCA_CLI` | No | `orca` | Orca CLI executable |
+| `ORCA_AGENT` | No | `claude` | Orca agent id |
+| `ORCA_TIMEOUT` | No | `600` | Seconds to wait for the agent summary |
 | `CALENDAR_PROVIDER` | No | `microsoft` | `google` or `microsoft` |
 | `MS_CLIENT_ID` | If Microsoft | — | Azure app registration |
 | `MS_CLIENT_SECRET` | If Microsoft | — | Azure app secret |
@@ -72,5 +88,9 @@ Calendar Watcher → Audio Recorder → Transcriber → Summarizer → Notion Pu
 | `CHUNK_DURATION` | No | `300` | Audio chunk size (seconds) |
 | `SILENCE_THRESHOLD` | No | `0.01` | RMS threshold for silence detection |
 | `RECORDINGS_DIR` | No | `./recordings` | Where WAV files are saved |
-| `GPT_MODEL` | No | `gpt-4o` | Summarization model |
+| `TRANSCRIPTS_DIR` | No | `./transcripts` | Transcript files (read by Orca agent) |
+| `DB_PATH` | No | `./meetings.db` | SQLite database |
+| `AUDIO_RETENTION_DAYS` | No | `7` | Delete WAVs older than N days (0 = keep) |
+| `GPT_MODEL` | No | `gpt-4o` | Fallback summarization model |
 | `WHISPER_MODEL` | No | `whisper-1` | Transcription model |
+| `ENABLE_DIARIZATION` | No | `false` | WhisperX speaker labels (needs `HF_AUTH_TOKEN`) |

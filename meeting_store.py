@@ -3,6 +3,12 @@ Meeting Store — local SQLite database for meeting history and search.
 
 Stores meeting metadata, transcripts, summaries, and action items
 with full-text search support via FTS5.
+
+Processing states (status column):
+  recorded → transcribing → transcribed → summarizing → summarized
+  → publishing → published | failed
+Each pipeline stage persists its output before the next stage runs, so a
+failure can be retried from the last good stage (see MeetingAgent.process_stored_meeting).
 """
 
 import json
@@ -10,6 +16,17 @@ import logging
 import sqlite3
 
 logger = logging.getLogger(__name__)
+
+# Columns added after the initial release; applied via ALTER TABLE for old DBs
+_MIGRATIONS = [
+    "ALTER TABLE meetings ADD COLUMN status TEXT DEFAULT ''",
+    "ALTER TABLE meetings ADD COLUMN error TEXT DEFAULT ''",
+    "ALTER TABLE meetings ADD COLUMN audio_files TEXT DEFAULT '[]'",
+    "ALTER TABLE meetings ADD COLUMN transcript_path TEXT DEFAULT ''",
+    "ALTER TABLE meetings ADD COLUMN summary_json TEXT DEFAULT ''",
+    "ALTER TABLE meetings ADD COLUMN unresolved_questions TEXT DEFAULT '[]'",
+    "ALTER TABLE meetings ADD COLUMN risks_blockers TEXT DEFAULT '[]'",
+]
 
 
 class MeetingStore:
@@ -61,61 +78,155 @@ class MeetingStore:
                 content='meetings', content_rowid='rowid'
             );
         """)
+
+        for migration in _MIGRATIONS:
+            try:
+                self._conn.execute(migration)
+            except sqlite3.OperationalError:
+                pass  # column already exists
+
+        # External-content FTS5 must be synced via triggers, not manual
+        # INSERT OR REPLACE (which leaves stale index entries behind).
+        self._conn.executescript("""
+            CREATE TRIGGER IF NOT EXISTS meetings_fts_ai AFTER INSERT ON meetings BEGIN
+                INSERT INTO meetings_fts(rowid, title, summary, transcript, key_decisions, topics)
+                VALUES (new.rowid, new.title, new.summary, new.transcript, new.key_decisions, new.topics);
+            END;
+            CREATE TRIGGER IF NOT EXISTS meetings_fts_ad AFTER DELETE ON meetings BEGIN
+                INSERT INTO meetings_fts(meetings_fts, rowid, title, summary, transcript, key_decisions, topics)
+                VALUES ('delete', old.rowid, old.title, old.summary, old.transcript, old.key_decisions, old.topics);
+            END;
+            CREATE TRIGGER IF NOT EXISTS meetings_fts_au AFTER UPDATE ON meetings BEGIN
+                INSERT INTO meetings_fts(meetings_fts, rowid, title, summary, transcript, key_decisions, topics)
+                VALUES ('delete', old.rowid, old.title, old.summary, old.transcript, old.key_decisions, old.topics);
+                INSERT INTO meetings_fts(rowid, title, summary, transcript, key_decisions, topics)
+                VALUES (new.rowid, new.title, new.summary, new.transcript, new.key_decisions, new.topics);
+            END;
+        """)
         self._conn.commit()
 
-    def save_meeting(self, meeting, summary, notion_url: str = "") -> None:
-        """Save a meeting and its action items to the database."""
-        attendees = json.dumps(meeting.attendees)
-        topics = json.dumps(summary.topics_discussed)
-        decisions = json.dumps(summary.key_decisions)
+    # ------------------------------------------------------------------
+    # Pipeline stage persistence
+    # ------------------------------------------------------------------
+
+    def upsert_meeting(self, meeting, status: str = "recorded",
+                       audio_files: list | None = None) -> None:
+        """Create or update the meeting row with calendar metadata.
+
+        Uses UPSERT (not INSERT OR REPLACE) so the rowid is stable and the
+        FTS index stays consistent; re-running a stage never duplicates rows.
+        """
+        self._conn.execute("""
+            INSERT INTO meetings (id, title, platform, meeting_url, organizer,
+                                  attendees, start_time, end_time, status, audio_files)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title=excluded.title, platform=excluded.platform,
+                meeting_url=excluded.meeting_url, organizer=excluded.organizer,
+                attendees=excluded.attendees, start_time=excluded.start_time,
+                end_time=excluded.end_time, status=excluded.status,
+                audio_files=excluded.audio_files, error=''
+        """, (
+            meeting.id, meeting.title, meeting.platform, meeting.meeting_url,
+            meeting.organizer, json.dumps(meeting.attendees),
+            meeting.start.isoformat(), meeting.end.isoformat(),
+            status, json.dumps([str(f) for f in (audio_files or [])]),
+        ))
+        self._conn.commit()
+
+    def set_status(self, meeting_id: str, status: str, error: str = "") -> None:
+        self._conn.execute(
+            "UPDATE meetings SET status = ?, error = ? WHERE id = ?",
+            (status, error, meeting_id),
+        )
+        self._conn.commit()
+        if error:
+            logger.warning(f"Meeting {meeting_id} → {status}: {error}")
+
+    def set_transcript(self, meeting_id: str, transcript: str,
+                       transcript_path: str = "") -> None:
+        self._conn.execute(
+            "UPDATE meetings SET transcript = ?, transcript_path = ?, "
+            "status = 'transcribed', error = '' WHERE id = ?",
+            (transcript, transcript_path, meeting_id),
+        )
+        self._conn.commit()
+
+    def save_summary(self, meeting_id: str, summary) -> None:
+        """Persist a MeetingSummary (structured fields + raw JSON) and action items."""
+        from dataclasses import asdict
+
+        raw = asdict(summary)
+        raw.pop("transcript", None)  # stored in its own column
 
         self._conn.execute("""
-            INSERT OR REPLACE INTO meetings
-                (id, title, summary, platform, meeting_url, organizer, attendees,
-                 start_time, end_time, topics, key_decisions, follow_up_date,
-                 transcript, notion_url)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            UPDATE meetings SET
+                title = COALESCE(NULLIF(?, ''), title),
+                summary = ?, topics = ?, key_decisions = ?,
+                follow_up_date = ?, summary_json = ?,
+                unresolved_questions = ?, risks_blockers = ?,
+                status = 'summarized', error = ''
+            WHERE id = ?
         """, (
-            meeting.id,
-            summary.title or meeting.title,
+            summary.title,
             summary.summary,
-            meeting.platform,
-            meeting.meeting_url,
-            meeting.organizer,
-            attendees,
-            meeting.start.isoformat(),
-            meeting.end.isoformat(),
-            topics,
-            decisions,
+            json.dumps(summary.topics_discussed),
+            json.dumps(summary.key_decisions),
             summary.follow_up_date,
-            summary.transcript,
-            notion_url,
+            json.dumps(raw),
+            json.dumps(summary.unresolved_questions),
+            json.dumps(summary.risks_and_blockers),
+            meeting_id,
         ))
 
-        # Delete old action items for this meeting (in case of re-processing)
-        self._conn.execute("DELETE FROM action_items WHERE meeting_id = ?", (meeting.id,))
-
-        # Insert action items
+        # Re-insert action items (idempotent on re-processing)
+        self._conn.execute("DELETE FROM action_items WHERE meeting_id = ?", (meeting_id,))
         for item in summary.action_items:
+            if not isinstance(item, dict):
+                continue
             self._conn.execute("""
-                INSERT INTO action_items (meeting_id, task, owner, deadline)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO action_items (meeting_id, task, owner, deadline, status)
+                VALUES (?, ?, ?, ?, ?)
             """, (
-                meeting.id,
-                item.get("task", ""),
-                item.get("owner", ""),
-                item.get("deadline", ""),
+                meeting_id,
+                str(item.get("task") or ""),
+                str(item.get("owner") or ""),
+                str(item.get("due") or item.get("deadline") or ""),
+                str(item.get("status") or "open"),
             ))
-
-        # Sync FTS index
-        self._conn.execute("""
-            INSERT OR REPLACE INTO meetings_fts(rowid, title, summary, transcript, key_decisions, topics)
-            SELECT rowid, title, summary, transcript, key_decisions, topics
-            FROM meetings WHERE id = ?
-        """, (meeting.id,))
-
         self._conn.commit()
-        logger.info(f"Meeting saved to local DB: {summary.title or meeting.title}")
+        logger.info(f"Summary saved to local DB for meeting {meeting_id}")
+
+    def set_notion_url(self, meeting_id: str, url: str) -> None:
+        self._conn.execute(
+            "UPDATE meetings SET notion_url = ?, status = 'published', error = '' WHERE id = ?",
+            (url, meeting_id),
+        )
+        self._conn.commit()
+
+    def get_incomplete(self) -> list[dict]:
+        """Meetings whose pipeline didn't reach 'published' (for retry)."""
+        rows = self._conn.execute("""
+            SELECT * FROM meetings
+            WHERE status != '' AND status != 'published'
+            ORDER BY start_time DESC
+        """).fetchall()
+        return [self._hydrate(dict(r)) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _hydrate(meeting: dict) -> dict:
+        for key in ("attendees", "topics", "key_decisions", "audio_files",
+                    "unresolved_questions", "risks_blockers"):
+            if key in meeting:
+                try:
+                    meeting[key] = json.loads(meeting[key] or "[]")
+                except (json.JSONDecodeError, TypeError):
+                    meeting[key] = []
+        return meeting
 
     def get_meeting(self, meeting_id: str) -> dict | None:
         """Get full meeting record with action items."""
@@ -126,16 +237,11 @@ class MeetingStore:
         if not row:
             return None
 
-        meeting = dict(row)
-        meeting["attendees"] = json.loads(meeting["attendees"])
-        meeting["topics"] = json.loads(meeting["topics"])
-        meeting["key_decisions"] = json.loads(meeting["key_decisions"])
-
+        meeting = self._hydrate(dict(row))
         items = self._conn.execute(
             "SELECT * FROM action_items WHERE meeting_id = ?", (meeting_id,)
         ).fetchall()
         meeting["action_items"] = [dict(item) for item in items]
-
         return meeting
 
     def list_meetings(
@@ -148,7 +254,7 @@ class MeetingStore:
         """List meetings with optional filters. Returns metadata only (no transcript)."""
         query = """
             SELECT id, title, summary, platform, organizer, attendees,
-                   start_time, end_time, topics, notion_url, created_at
+                   start_time, end_time, topics, notion_url, status, error, created_at
             FROM meetings WHERE 1=1
         """
         params = []
@@ -167,13 +273,7 @@ class MeetingStore:
         params.append(limit)
 
         rows = self._conn.execute(query, params).fetchall()
-        results = []
-        for row in rows:
-            m = dict(row)
-            m["attendees"] = json.loads(m["attendees"])
-            m["topics"] = json.loads(m["topics"])
-            results.append(m)
-        return results
+        return [self._hydrate(dict(row)) for row in rows]
 
     def search_meetings(self, query: str, limit: int = 20) -> list[dict]:
         """Full-text search across meeting transcripts and summaries."""
@@ -225,6 +325,16 @@ class MeetingStore:
         )
         self._conn.commit()
         return cursor.rowcount > 0
+
+    def get_unresolved_questions(self, limit: int = 50) -> list[dict]:
+        """Meetings with open questions, newest first."""
+        rows = self._conn.execute("""
+            SELECT id, title, start_time, unresolved_questions, notion_url
+            FROM meetings
+            WHERE unresolved_questions != '[]' AND unresolved_questions != ''
+            ORDER BY start_time DESC LIMIT ?
+        """, (limit,)).fetchall()
+        return [self._hydrate(dict(r)) for r in rows]
 
     def get_meetings_by_date(self, date: str) -> list[dict]:
         """Get all meetings on a specific date (YYYY-MM-DD)."""

@@ -1,31 +1,41 @@
-# Invisible Meeting Agent
+# Meeting Intelligence Agent (Orca Bot)
 
 A bot-free, local meeting recorder that automatically captures your MS Teams and Zoom
-meetings, transcribes them with OpenAI Whisper, generates structured summaries + action
-items with GPT, and pushes everything to Notion. Includes a local SQLite database with
-full-text search and an MCP server so AI agents (like Claude) can query your meeting history.
+meetings, transcribes them with OpenAI Whisper, generates structured meeting intelligence
+with the **Claude agent running inside the Orca IDE harness** (no Anthropic/OpenAI key
+needed for summarization), and pushes everything to Notion. Includes a local SQLite
+database with full-text search and an MCP server so AI agents can query your meeting history.
 
 **No bot joins your call.** It records system audio directly via Windows WASAPI loopback.
 
 ## Architecture
 
 ```
-Calendar Watcher ──► System Audio Recorder ──► Whisper API ──► GPT ──► Notion API
-  (polls every 60s)    (WASAPI loopback)       (transcribe)  (summarize) (create page)
-                                                                   │
-                                                              Local SQLite DB
-                                                              (FTS5 search)
-                                                                   │
-                                                             MCP Server (stdio)
-                                                         (AI agents query meetings)
+Calendar Watcher ──► System Audio Recorder ──► Whisper API ──► Orca Claude Agent ──► Notion API
+  (polls every 60s)    (WASAPI loopback)       (transcribe)     (summarize, no       (create page)
+                                                │                API key)                 ▲
+                                                ▼                     │                   │
+                                        transcripts/*.txt            ▼                   │
+                                                              Local SQLite DB ───────────┘
+                                                              (FTS5, pipeline states, retry)
+                                                                     │
+                                                              MCP Server (stdio)
+                                                          (AI agents query meetings)
 ```
+
+Every pipeline stage persists its output to SQLite before the next stage runs
+(`recorded → transcribing → transcribed → summarizing → summarized → publishing →
+published | failed`), so a failure at any stage is retryable with
+`python main.py --retry-failed` — without re-recording or re-transcribing.
 
 ## Features
 
 - **Bot-free recording** — WASAPI loopback captures system audio; no bot joins the call
 - **Auto-detection** — polls Google/Outlook calendar and starts recording when a meeting is active
 - **Silence auto-stop** — stops recording after 30s of silence (configurable)
-- **Structured summaries** — GPT extracts title, summary, key decisions, action items, attendees, topics, sentiment, and key quotes
+- **Structured meeting intelligence** — the Orca Claude agent extracts title, executive summary, discussion topics, key decisions, action items (owner/due/priority/status), risks & blockers, unresolved questions, follow-up steps, attendees, sentiment, and key quotes
+- **No summarization API key** — summarization reuses the Claude agent already authenticated in your Orca IDE (`SUMMARIZER=openai` falls back to GPT if you prefer)
+- **Crash-safe pipeline** — every stage persisted to SQLite; `--retry-failed` resumes from the last good stage; no duplicate Notion pages
 - **Notion integration** — pushes full meeting notes as rich Notion pages
 - **Local database** — SQLite with FTS5 full-text search across all transcripts and summaries
 - **MCP server** — AI agents can search meetings, list action items, and query history
@@ -139,9 +149,14 @@ The MCP server lets AI agents (Claude Desktop, Claude Code, etc.) query your mee
 | `list_meetings` | List past meetings with date/platform filters |
 | `get_meeting_details` | Full summary + transcript for a specific meeting |
 | `search_meetings` | Full-text keyword search across all transcripts |
-| `list_action_items` | Action items filtered by owner/status |
+| `list_action_items` | Action items filtered by owner/status (find tasks assigned to a person) |
 | `get_meetings_by_date` | All meetings on a specific date |
 | `update_action_item` | Mark an action item completed or reopen it |
+| `get_transcript` | Full transcript of a specific meeting |
+| `get_summary` | Structured summary of a meeting (no transcript) |
+| `find_decisions` | Search decisions across meetings by keyword |
+| `list_unresolved_questions` | Open questions from recent meetings |
+| `get_pipeline_status` | Recent meetings with processing status + errors |
 
 ### Launch standalone
 
@@ -212,7 +227,22 @@ python main.py --uninstall-service # Remove auto-start
 python main.py --install-startup  # Basic startup folder entry
 python main.py --mcp-server       # Launch MCP server (stdio mode)
 python main.py --backfill-db      # Import Notion pages into local SQLite
+python main.py --status           # Recent meetings + pipeline states + failures
+python main.py --retry-failed     # Resume incomplete/failed meetings
 ```
+
+## Testing
+
+```bash
+python -m unittest test_agent -v
+```
+
+14 tests cover: meeting detection, the SQLite pipeline states, FTS search (including
+the update-staleness regression), action items, Orca agent invocation (subprocess
+mocked), JSON schema validation, pipeline idempotency (no duplicate Notion pages),
+Notion-failure recovery, and the silence-auto-stop data-loss regression.
+External services are mocked; no audio hardware needed (tests run on macOS/Linux too —
+only live recording requires Windows).
 
 ## How It Works
 
@@ -231,12 +261,26 @@ that contain meeting links (Teams/Zoom URLs). When found, it starts recording. W
 event ends, the meeting app closes, or 30 seconds of silence is detected, it stops.
 
 ### Processing Pipeline
-1. Audio saved as WAV chunks (5-min segments for reliability)
-2. Chunks sent to Whisper API for transcription (auto-splits files >25MB)
-3. Full transcript sent to GPT with a structured prompt
-4. GPT returns: title, summary, key decisions, action items, attendees, topics, sentiment, key quotes
-5. Everything pushed to Notion as a rich page with toggles and to-do blocks
-6. Meeting saved to local SQLite database (FTS5-indexed for search)
+1. Audio saved as WAV chunks (5-min segments for reliability); meeting row persisted (`recorded`)
+2. Chunks sent to Whisper API for transcription (auto-splits files >25MB); transcript saved to SQLite + `transcripts/` (`transcribed`)
+3. The Claude agent in the Orca harness reads the transcript file and returns validated structured JSON (`summarized`)
+4. Intelligence extracted: executive summary, discussion topics, decisions, action items (owner/due/priority/status), risks & blockers, unresolved questions, follow-up, quotes
+5. Everything pushed to Notion as a rich page with toggles and to-do blocks (`published`)
+6. Any stage failure marks the row `failed` with the error; `--retry-failed` resumes from the last good stage
+
+### Orca Claude Summarization (how it works)
+The app shells out to the Orca CLI — the same supported interface the Orca IDE uses:
+
+1. `orca agent launch --agent claude --prompt <instructions> --json` starts a background
+   Claude chat in this project's workspace. The prompt points at the transcript file
+   (file-based because Windows caps argv at ~32KB).
+2. The app polls `orca agent read orca_session_id:<id> --json` until `state == "done"`.
+3. The agent's reply is parsed and schema-validated before anything is saved.
+
+Requirements: the Orca desktop app running on this machine with the `claude` agent
+installed (`orca agent installed --json` to check). No Anthropic or OpenAI key is used
+for summarization. If Orca is unavailable at startup, the app logs a warning and falls
+back to OpenAI GPT (`OPENAI_API_KEY`).
 
 ## Configuration
 
@@ -248,7 +292,13 @@ All settings are in `.env`. See `config.py` for defaults.
 | `NOTION_TOKEN` | — | Required. Notion integration token |
 | `NOTION_DATABASE_ID` | — | Required. 32-char hex from database URL |
 | `CALENDAR_PROVIDER` | `microsoft` | `google` or `microsoft` |
-| `GPT_MODEL` | `gpt-4o` | Model for summarization |
+| `SUMMARIZER` | `orca` | `orca` (Claude via Orca harness) or `openai` (GPT) |
+| `ORCA_CLI` | `orca` | Path/name of the Orca CLI executable |
+| `ORCA_AGENT` | `claude` | Orca agent id used for summarization |
+| `ORCA_TIMEOUT` | `600` | Seconds to wait for the Orca agent's summary |
+| `AUDIO_RETENTION_DAYS` | `7` | Delete recordings older than N days (0 = keep) |
+| `TRANSCRIPTS_DIR` | `./transcripts` | Transcript files (read by the Orca agent) |
+| `GPT_MODEL` | `gpt-4o` | Model for summarization (openai mode/fallback) |
 | `WHISPER_MODEL` | `whisper-1` | OpenAI Whisper model |
 | `POLL_INTERVAL` | `60` | Calendar check interval (seconds) |
 | `CHUNK_DURATION` | `300` | Audio chunk size (seconds) |
@@ -266,10 +316,12 @@ MeetingAssistance/
 ├── config.py            # Environment-driven configuration
 ├── calendar_watcher.py  # Google/Microsoft calendar polling
 ├── audio_recorder.py    # WASAPI loopback recording
-├── transcriber.py       # Whisper transcription + GPT summarization + diarization
+├── transcriber.py       # Whisper transcription + GPT summarization (fallback) + diarization
+├── orca_summarizer.py   # Claude summarization via the Orca IDE harness (no API key)
 ├── notion_pusher.py     # Notion page creation
-├── meeting_store.py     # SQLite database with FTS5 search
-├── mcp_server.py        # MCP stdio server (6 tools)
+├── meeting_store.py     # SQLite database with FTS5 search + pipeline states
+├── mcp_server.py        # MCP stdio server (11 tools)
+├── test_agent.py        # Test suite (python -m unittest test_agent)
 ├── requirements.txt     # Core dependencies
 ├── requirements-diarization.txt  # Optional WhisperX/torch deps
 └── .env                 # API keys and configuration (not committed)

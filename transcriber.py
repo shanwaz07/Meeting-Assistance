@@ -26,13 +26,17 @@ MAX_FILE_SIZE = 25 * 1024 * 1024  # 25 MB
 
 @dataclass
 class MeetingSummary:
-    """Structured meeting output from GPT."""
+    """Structured meeting intelligence produced by the summarizer (Orca Claude or GPT)."""
     title: str = ""
     summary: str = ""
     key_decisions: list[str] = field(default_factory=list)
-    action_items: list[dict] = field(default_factory=list)
+    action_items: list[dict] = field(default_factory=list)  # {task, owner, due, priority, status}
     attendees_mentioned: list[str] = field(default_factory=list)
     topics_discussed: list[str] = field(default_factory=list)
+    discussion_topics: list[dict] = field(default_factory=list)  # {topic, details}
+    risks_and_blockers: list[str] = field(default_factory=list)
+    unresolved_questions: list[str] = field(default_factory=list)
+    follow_up: list[str] = field(default_factory=list)
     follow_up_date: str = ""
     transcript: str = ""
     sentiment: str = ""
@@ -153,8 +157,10 @@ class Summarizer:
     def __init__(self):
         self.client = OpenAI(api_key=config.OPENAI_API_KEY)
 
-    def summarize(self, transcript: str, meeting_title: str = "") -> MeetingSummary:
-        """Generate a structured summary from a meeting transcript."""
+    def summarize(self, transcript: str, meeting_title: str = "",
+                  transcript_path=None) -> MeetingSummary:
+        """Generate a structured summary from a meeting transcript.
+        (transcript_path is accepted for interface parity with OrcaSummarizer.)"""
         if not transcript.strip():
             logger.warning("Empty transcript, skipping summarization")
             return MeetingSummary(title=meeting_title, transcript="(empty)")

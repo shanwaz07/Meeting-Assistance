@@ -30,8 +30,19 @@ class Config:
     CHUNK_DURATION: int = int(os.getenv("CHUNK_DURATION", "300"))
     SILENCE_THRESHOLD: float = float(os.getenv("SILENCE_THRESHOLD", "0.01"))
 
+    # Summarization provider: "orca" (Claude via Orca harness, no API key)
+    # or "openai" (GPT via OPENAI_API_KEY)
+    SUMMARIZER: str = os.getenv("SUMMARIZER", "orca")
+    ORCA_CLI: str = os.getenv("ORCA_CLI", "orca")
+    ORCA_AGENT: str = os.getenv("ORCA_AGENT", "claude")
+    ORCA_TIMEOUT: int = int(os.getenv("ORCA_TIMEOUT", "600"))
+
+    # Retention (days; 0 = keep forever)
+    AUDIO_RETENTION_DAYS: int = int(os.getenv("AUDIO_RETENTION_DAYS", "7"))
+
     # Paths
     RECORDINGS_DIR: Path = Path(os.getenv("RECORDINGS_DIR", "./recordings"))
+    TRANSCRIPTS_DIR: Path = Path(os.getenv("TRANSCRIPTS_DIR", "./transcripts"))
     DB_PATH: Path = Path(os.getenv("DB_PATH", "./meetings.db"))
 
     # Speaker diarization (optional)
