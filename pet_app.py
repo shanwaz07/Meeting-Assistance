@@ -241,23 +241,33 @@ class PetPipeline:
     def set_monitoring(self, on: bool) -> str | None:
         if on == self.monitoring:
             return None
-        if on:
-            if not self.ready:
-                return "Agent is still starting up"
-            try:
-                if not self.agent.calendar:
-                    from calendar_watcher import create_watcher
-                    self.agent.calendar = create_watcher()
-            except Exception as e:
-                return f"Calendar auth failed: {e}"
-            self._monitor_stop.clear()
-            self._monitor = threading.Thread(target=self._monitor_loop, daemon=True)
-            self._monitor.start()
-            self.monitoring = True
-        else:
+        if not on:
             self._monitor_stop.set()
             self.monitoring = False
+            return None
+        if not self.ready:
+            return "Agent is still starting up"
+        # Calendar auth can block for minutes (interactive Google sign-in when
+        # the refresh token has expired) — NEVER run it on the UI thread.
+        threading.Thread(target=self._enable_monitoring, daemon=True).start()
         return None
+
+    def _enable_monitoring(self):
+        try:
+            if not self.agent.calendar:
+                self._emit("state", state="processing",
+                           detail="connecting calendar — a Google sign-in page may open")
+                from calendar_watcher import create_watcher
+                self.agent.calendar = create_watcher()
+        except Exception as e:
+            logger.exception("Calendar auth failed")
+            self._emit("state", state="error", detail=f"calendar auth failed: {str(e)[:70]}")
+            return
+        self._monitor_stop.clear()
+        self._monitor = threading.Thread(target=self._monitor_loop, daemon=True)
+        self._monitor.start()
+        self.monitoring = True
+        self._emit("state", state="idle", detail="calendar monitoring on")
 
     def _monitor_loop(self):
         while not self._monitor_stop.is_set():
@@ -449,8 +459,15 @@ class PetApp:
 
     def cmd_monitor(self, on):
         err = self.pipeline.set_monitoring(on)
-        self._msg("Meeting monitoring",
-                  err or f"Calendar monitoring {'enabled' if on else 'disabled'}")
+        if err:
+            self._msg("Meeting monitoring", err)
+        elif on:
+            self._msg("Meeting monitoring",
+                      "Connecting to your calendar in the background.\n"
+                      "If your Google sign-in has expired, a browser page will "
+                      "open — complete it there. The pet stays responsive.")
+        else:
+            self._msg("Meeting monitoring", "Calendar monitoring disabled")
 
     def cmd_pause_agent(self, paused):
         self.pipeline.agent_paused = paused
