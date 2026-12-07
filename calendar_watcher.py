@@ -11,6 +11,7 @@ Returns meeting metadata so the recorder knows when to start/stop.
 import re
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -191,18 +192,37 @@ class GoogleCalendarWatcher:
 class MicrosoftCalendarWatcher:
     """Watches Outlook/Teams calendar via Microsoft Graph API."""
 
-    def __init__(self):
+    CACHE_PATH = Path(__file__).absolute().parent / "ms_token_cache.json"
+
+    def __init__(self, on_device_code=None):
         self.access_token = None
+        # Called with (verification_uri, user_code) when interactive sign-in
+        # is needed — lets GUI hosts (the pet) show the code; stdout has it too.
+        self.on_device_code = on_device_code
         self._authenticate()
+
+    def _save_cache(self):
+        if self._cache.has_state_changed:
+            self.CACHE_PATH.write_text(self._cache.serialize())
 
     def _authenticate(self):
         """Authenticate with Microsoft Graph using MSAL."""
-        from msal import PublicClientApplication
+        from msal import PublicClientApplication, SerializableTokenCache
         from config import config
+
+        # Persist the token cache: without it every process restart forces a
+        # new device-code sign-in (MSAL's default cache is memory-only).
+        self._cache = SerializableTokenCache()
+        if self.CACHE_PATH.exists():
+            try:
+                self._cache.deserialize(self.CACHE_PATH.read_text())
+            except Exception:
+                logger.warning("MS token cache unreadable; starting fresh")
 
         self.app = PublicClientApplication(
             config.MS_CLIENT_ID,
             authority=f"https://login.microsoftonline.com/{config.MS_TENANT_ID}",
+            token_cache=self._cache,
         )
 
         scopes = ["Calendars.Read"]
@@ -214,6 +234,7 @@ class MicrosoftCalendarWatcher:
             if result and "access_token" in result:
                 self.access_token = result["access_token"]
                 logger.info("Microsoft Graph: using cached token")
+                self._save_cache()
                 return
 
         # Interactive login
@@ -225,10 +246,15 @@ class MicrosoftCalendarWatcher:
         print(f"To sign in, visit: {flow['verification_uri']}")
         print(f"Enter code: {flow['user_code']}")
         print(f"{'='*50}\n")
+        logger.info(f"Microsoft sign-in: visit {flow['verification_uri']}, "
+                    f"code {flow['user_code']}")
+        if self.on_device_code:
+            self.on_device_code(flow["verification_uri"], flow["user_code"])
 
         result = self.app.acquire_token_by_device_flow(flow)
         if "access_token" in result:
             self.access_token = result["access_token"]
+            self._save_cache()
             logger.info("Microsoft Graph authenticated successfully")
         else:
             raise Exception(f"Auth failed: {result.get('error_description', 'Unknown')}")
@@ -242,6 +268,7 @@ class MicrosoftCalendarWatcher:
             )
             if result and "access_token" in result:
                 self.access_token = result["access_token"]
+                self._save_cache()
                 return
 
         # Silent refresh failed — re-authenticate interactively
@@ -330,13 +357,17 @@ class MicrosoftCalendarWatcher:
         return [m for m in meetings if m.is_active]
 
 
-def create_watcher():
-    """Factory: create the right calendar watcher based on config."""
+def create_watcher(on_device_code=None):
+    """Factory: create the right calendar watcher based on config.
+
+    on_device_code: optional (verification_uri, user_code) callback for GUI
+    hosts; used by the Microsoft device-flow sign-in, ignored by Google.
+    """
     from config import config
 
     if config.CALENDAR_PROVIDER == "google":
         return GoogleCalendarWatcher()
     elif config.CALENDAR_PROVIDER == "microsoft":
-        return MicrosoftCalendarWatcher()
+        return MicrosoftCalendarWatcher(on_device_code=on_device_code)
     else:
         raise ValueError(f"Unknown calendar provider: {config.CALENDAR_PROVIDER}")

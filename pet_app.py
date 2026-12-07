@@ -256,9 +256,11 @@ class PetPipeline:
         try:
             if not self.agent.calendar:
                 self._emit("state", state="processing",
-                           detail="connecting calendar — a Google sign-in page may open")
+                           detail="connecting calendar — a sign-in may open")
                 from calendar_watcher import create_watcher
-                self.agent.calendar = create_watcher()
+                self.agent.calendar = create_watcher(
+                    on_device_code=lambda uri, code: self._emit(
+                        "device_code", uri=uri, code=code))
         except Exception as e:
             logger.exception("Calendar auth failed")
             self._emit("state", state="error", detail=f"calendar auth failed: {str(e)[:70]}")
@@ -699,6 +701,14 @@ class PetApp:
                     self._set_state(data["state"], data.get("detail", ""))
                 elif kind == "transcript":
                     self._refresh_transcript()
+                elif kind == "device_code":
+                    webbrowser.open(data["uri"])
+                    self._text_window(
+                        "Microsoft sign-in",
+                        f"A browser page opened: {data['uri']}\n\n"
+                        f"Enter this code there:\n\n        {data['code']}\n\n"
+                        "(Use the Copy button, then paste just the code.)\n"
+                        "Monitoring starts automatically once you finish.")
         except queue.Empty:
             pass
         if self.state == "completed" and time.time() - self._completed_at > 4:
