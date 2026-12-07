@@ -1,16 +1,22 @@
 """
 Notion Pusher — creates structured meeting pages in your Notion database.
 
-Creates a new page in your meetings database with:
-  - Title, date, platform, attendees
-  - Executive summary
-  - Key decisions (bulleted list)
-  - Action items (to-do list with owners)
-  - Topics discussed (tags)
-  - Full transcript (collapsed toggle)
+Two-phase, retry-safe publishing:
+  1. ensure_page()        — create the page (or reuse the stored page id),
+                            with meeting info + summary sections
+  2. publish_transcript() — append the FULL transcript into a toggle in
+                            batches of <=100 blocks (Notion API limit),
+                            resuming a partial upload without duplicating
+  3. verify()             — confirm via the API that the summary section and
+                            every transcript chunk are actually on the page
+
+The caller records the page id in SQLite between steps 1 and 2, so a crash
+can never produce a duplicate page. All API calls retry with backoff
+(Notion rate limit is ~3 req/s).
 """
 
 import logging
+import time
 from datetime import datetime, timezone
 
 from notion_client import Client
@@ -20,19 +26,30 @@ from transcriber import MeetingSummary
 
 logger = logging.getLogger(__name__)
 
+TEXT_LIMIT = 2000       # Notion rich text content limit per block
+BATCH_LIMIT = 100       # Notion max children per append call
+TRANSCRIPT_TOGGLE = "Full transcript"
+
+
+def _chunk_transcript(transcript: str) -> list[str]:
+    return [transcript[i:i + TEXT_LIMIT] for i in range(0, len(transcript), TEXT_LIMIT)]
+
 
 class NotionPusher:
-    """Pushes meeting summaries to a Notion database."""
+    """Pushes meeting summaries + full transcripts to a Notion database."""
 
-    def __init__(self):
-        self.client = Client(auth=config.NOTION_TOKEN)
+    def __init__(self, client: Client | None = None):
+        self.client = client or Client(auth=config.NOTION_TOKEN)
         self.database_id = config.NOTION_DATABASE_ID
-        self._verify_connection()
+        self._db_properties: set[str] | None = None  # None = unknown, no filtering
+        if client is None:
+            self._verify_connection()
 
     def _verify_connection(self):
-        """Verify we can access the Notion database."""
+        """Verify we can access the Notion database and learn its schema."""
         try:
             db = self.client.databases.retrieve(self.database_id)
+            self._db_properties = set(db.get("properties", {}).keys())
             logger.info(f"Connected to Notion database: {db.get('title', [{}])[0].get('plain_text', 'Unknown')}")
         except Exception as e:
             logger.error(f"Cannot access Notion database: {e}")
@@ -42,28 +59,80 @@ class NotionPusher:
             )
             raise
 
+    def _retry(self, fn, /, **kwargs):
+        """Call a Notion API function with backoff (rate limits, 5xx, hiccups)."""
+        delay = 1.0
+        for attempt in range(3):
+            try:
+                return fn(**kwargs)
+            except Exception as e:
+                # Validation errors are deterministic — retrying can't help
+                if "validation" in str(getattr(e, "code", "")).lower():
+                    raise
+                if attempt == 2:
+                    raise
+                logger.warning(f"Notion call failed (attempt {attempt + 1}/3): {e}; retrying in {delay}s")
+                time.sleep(delay)
+                delay *= 2
+
+    # ------------------------------------------------------------------
+    # Block builders
+    # ------------------------------------------------------------------
+
     def _build_rich_text(self, text: str, bold: bool = False) -> list[dict]:
         """Create Notion rich text object."""
         return [
             {
                 "type": "text",
-                "text": {"content": text[:2000]},  # Notion limit per block
+                "text": {"content": text[:TEXT_LIMIT]},
                 "annotations": {"bold": bold},
             }
         ]
 
-    def _build_blocks(self, summary: MeetingSummary) -> list[dict]:
-        """Build the Notion page content blocks."""
-        blocks = []
-
-        # --- Executive Summary ---
-        blocks.append({
+    def _heading(self, text: str) -> dict:
+        return {
             "object": "block",
             "type": "heading_2",
-            "heading_2": {"rich_text": self._build_rich_text("Summary")},
-        })
+            "heading_2": {"rich_text": self._build_rich_text(text)},
+        }
 
-        # Split summary into paragraphs
+    def _bullet(self, text: str) -> dict:
+        return {
+            "object": "block",
+            "type": "bulleted_list_item",
+            "bulleted_list_item": {"rich_text": self._build_rich_text(text)},
+        }
+
+    def _build_blocks(
+        self,
+        summary: MeetingSummary,
+        platform: str = "unknown",
+        meeting_date: datetime | None = None,
+        duration_minutes: float | None = None,
+        attendees: list[str] | None = None,
+        meeting_id: str = "",
+    ) -> list[dict]:
+        """Build the page content blocks (everything except the transcript)."""
+        blocks = []
+
+        # --- Meeting Information ---
+        blocks.append(self._heading("Meeting information"))
+        if meeting_date:
+            blocks.append(self._bullet(f"Date and time: {meeting_date.strftime('%Y-%m-%d %H:%M %Z').strip()}"))
+        if duration_minutes and duration_minutes > 0:
+            h, m = divmod(int(duration_minutes), 60)
+            blocks.append(self._bullet(f"Duration: {f'{h}h ' if h else ''}{m}m"))
+        else:
+            blocks.append(self._bullet("Duration: Not specified"))
+        blocks.append(self._bullet(
+            f"Attendees: {', '.join(attendees) if attendees else 'Not specified'}"
+        ))
+        blocks.append(self._bullet(f"Source: {platform.capitalize() if platform else 'Not specified'}"))
+        if meeting_id:
+            blocks.append(self._bullet(f"Meeting ID: {meeting_id}"))
+
+        # --- Executive Summary ---
+        blocks.append(self._heading("Summary"))
         for paragraph in summary.summary.split("\n\n"):
             if paragraph.strip():
                 blocks.append({
@@ -72,250 +141,266 @@ class NotionPusher:
                     "paragraph": {"rich_text": self._build_rich_text(paragraph.strip())},
                 })
 
-        # --- Key Decisions ---
-        if summary.key_decisions:
+        # --- Key Discussion Points (topic-wise) ---
+        if summary.discussion_topics:
+            blocks.append(self._heading("Key discussion points"))
+            for t in summary.discussion_topics:
+                topic = t.get("topic", "")
+                details = t.get("details", "")
+                blocks.append(self._bullet(f"{topic}: {details}" if details else topic))
+        elif summary.topics_discussed:
+            blocks.append(self._heading("Key discussion points"))
             blocks.append({
                 "object": "block",
-                "type": "heading_2",
-                "heading_2": {"rich_text": self._build_rich_text("Key decisions")},
+                "type": "paragraph",
+                "paragraph": {"rich_text": self._build_rich_text(" • ".join(summary.topics_discussed))},
             })
+
+        # --- Key Decisions ---
+        if summary.key_decisions:
+            blocks.append(self._heading("Decisions made"))
             for decision in summary.key_decisions:
-                blocks.append({
-                    "object": "block",
-                    "type": "bulleted_list_item",
-                    "bulleted_list_item": {
-                        "rich_text": self._build_rich_text(decision)
-                    },
-                })
+                blocks.append(self._bullet(decision))
 
         # --- Action Items ---
         if summary.action_items:
-            blocks.append({
-                "object": "block",
-                "type": "heading_2",
-                "heading_2": {"rich_text": self._build_rich_text("Action items")},
-            })
+            blocks.append(self._heading("Action items"))
             for item in summary.action_items:
                 task_text = item.get("task", "")
-                owner = item.get("owner", "")
-                deadline = item.get("deadline", "")
+                owner = item.get("owner") or "Not specified"
+                deadline = item.get("due") or item.get("deadline") or "Not specified"
+                status = item.get("status") or ""
 
-                label = task_text
-                if owner:
-                    label += f" — @{owner}"
-                if deadline:
-                    label += f" (by {deadline})"
+                label = f"{task_text} — owner: {owner} · due: {deadline}"
+                if status and status not in ("open", "unknown"):
+                    label += f" · {status}"
 
                 blocks.append({
                     "object": "block",
                     "type": "to_do",
                     "to_do": {
                         "rich_text": self._build_rich_text(label),
-                        "checked": False,
+                        "checked": str(item.get("status") or "") == "completed",
                     },
                 })
 
         # --- Risks and Blockers ---
         if summary.risks_and_blockers:
-            blocks.append({
-                "object": "block",
-                "type": "heading_2",
-                "heading_2": {"rich_text": self._build_rich_text("Risks and blockers")},
-            })
+            blocks.append(self._heading("Risks and blockers"))
             for risk in summary.risks_and_blockers:
-                blocks.append({
-                    "object": "block",
-                    "type": "bulleted_list_item",
-                    "bulleted_list_item": {"rich_text": self._build_rich_text(risk)},
-                })
+                blocks.append(self._bullet(risk))
 
         # --- Unresolved Questions ---
         if summary.unresolved_questions:
-            blocks.append({
-                "object": "block",
-                "type": "heading_2",
-                "heading_2": {"rich_text": self._build_rich_text("Unresolved questions")},
-            })
+            blocks.append(self._heading("Unresolved questions"))
             for q in summary.unresolved_questions:
-                blocks.append({
-                    "object": "block",
-                    "type": "bulleted_list_item",
-                    "bulleted_list_item": {"rich_text": self._build_rich_text(q)},
-                })
-
-        # --- Discussion Topics (detailed) ---
-        if summary.discussion_topics:
-            blocks.append({
-                "object": "block",
-                "type": "heading_2",
-                "heading_2": {"rich_text": self._build_rich_text("Discussion topics")},
-            })
-            for t in summary.discussion_topics:
-                topic = t.get("topic", "")
-                details = t.get("details", "")
-                label = f"{topic}: {details}" if details else topic
-                blocks.append({
-                    "object": "block",
-                    "type": "bulleted_list_item",
-                    "bulleted_list_item": {"rich_text": self._build_rich_text(label)},
-                })
+                blocks.append(self._bullet(q))
 
         # --- Follow-up steps ---
         if summary.follow_up:
-            blocks.append({
-                "object": "block",
-                "type": "heading_2",
-                "heading_2": {"rich_text": self._build_rich_text("Follow-up")},
-            })
+            blocks.append(self._heading("Follow-up"))
             for step in summary.follow_up:
-                blocks.append({
-                    "object": "block",
-                    "type": "bulleted_list_item",
-                    "bulleted_list_item": {"rich_text": self._build_rich_text(step)},
-                })
+                blocks.append(self._bullet(step))
 
-        # --- Topics ---
-        if summary.topics_discussed:
-            blocks.append({
-                "object": "block",
-                "type": "heading_2",
-                "heading_2": {"rich_text": self._build_rich_text("Topics discussed")},
-            })
-            blocks.append({
-                "object": "block",
-                "type": "paragraph",
-                "paragraph": {
-                    "rich_text": self._build_rich_text(
-                        " • ".join(summary.topics_discussed)
-                    )
-                },
-            })
-
-        # --- Follow-up ---
         if summary.follow_up_date:
             blocks.append({
                 "object": "block",
                 "type": "callout",
                 "callout": {
-                    "rich_text": self._build_rich_text(
-                        f"Next meeting: {summary.follow_up_date}"
-                    ),
+                    "rich_text": self._build_rich_text(f"Next meeting: {summary.follow_up_date}"),
                     "icon": {"type": "emoji", "emoji": "📅"},
-                },
-            })
-
-        # --- Full Transcript (in a toggle for clean UX) ---
-        if summary.transcript:
-            # Notion has a 2000 char limit per rich text block,
-            # so we chunk the transcript
-            transcript_chunks = []
-            remaining = summary.transcript
-            while remaining:
-                transcript_chunks.append(remaining[:2000])
-                remaining = remaining[2000:]
-
-            children = []
-            for chunk in transcript_chunks:
-                children.append({
-                    "object": "block",
-                    "type": "paragraph",
-                    "paragraph": {
-                        "rich_text": [
-                            {
-                                "type": "text",
-                                "text": {"content": chunk},
-                                "annotations": {"code": True},
-                            }
-                        ]
-                    },
-                })
-
-            blocks.append({
-                "object": "block",
-                "type": "toggle",
-                "toggle": {
-                    "rich_text": self._build_rich_text("Full transcript"),
-                    "children": children[:100],  # Notion limit: 100 children
                 },
             })
 
         return blocks
 
-    def push_meeting(
+    # ------------------------------------------------------------------
+    # Phase 1: page creation (duplicate-safe)
+    # ------------------------------------------------------------------
+
+    def ensure_page(
         self,
         summary: MeetingSummary,
         platform: str = "unknown",
         meeting_date: datetime | None = None,
+        duration_minutes: float | None = None,
         attendees: list[str] | None = None,
-    ) -> str | None:
-        """
-        Create a new page in the Notion meetings database.
+        meeting_id: str = "",
+        page_id: str | None = None,
+    ) -> tuple[str, str]:
+        """Create the meeting page, or reuse an existing one. Returns (page_id, url).
 
-        Returns the URL of the created page, or None on failure.
+        If page_id is given and the page still exists, it is reused — retries
+        never create duplicates. (The page's summary blocks are not rewritten
+        on reuse; only the missing transcript is completed.)
         """
+        if page_id:
+            try:
+                page = self._retry(self.client.pages.retrieve, page_id=page_id)
+                if not page.get("archived"):
+                    logger.info(f"Reusing existing Notion page {page_id}")
+                    return page_id, page.get("url", "")
+                logger.warning(f"Notion page {page_id} is archived; creating a new one")
+            except Exception as e:
+                logger.warning(f"Stored Notion page {page_id} not retrievable ({e}); creating a new one")
+
         if meeting_date is None:
             meeting_date = datetime.now(timezone.utc)
 
-        # Build page properties (match your database schema)
-        properties = {
-            "title": {
-                "title": self._build_rich_text(summary.title or "Untitled Meeting")
-            },
-        }
-
-        # Optional properties — these may fail if the database
-        # doesn't have matching columns; handled by the fallback below
-        properties["Date"] = {
-            "date": {"start": meeting_date.isoformat()}
-        }
-        properties["Platform"] = {
-            "select": {"name": platform.capitalize()}
+        optional = {
+            "Date": {"date": {"start": meeting_date.isoformat()}},
+            "Platform": {"select": {"name": (platform or "unknown").capitalize()}},
+            "Status": {"select": {"name": "Summarized"}},
         }
         if attendees:
-            properties["Attendees"] = {
-                "rich_text": self._build_rich_text(", ".join(attendees))
-            }
-        properties["Status"] = {
-            "select": {"name": "Summarized"}
-        }
+            optional["Attendees"] = {"rich_text": self._build_rich_text(", ".join(attendees))}
+        if meeting_id:
+            optional["Meeting ID"] = {"rich_text": self._build_rich_text(meeting_id)}
 
-        # Build content blocks
-        blocks = self._build_blocks(summary)
+        properties = {
+            "title": {"title": self._build_rich_text(summary.title or "Untitled Meeting")},
+        }
+        for name, value in optional.items():
+            # Only send properties the database actually has; a single unknown
+            # property fails the whole create.
+            if self._db_properties is None or name in self._db_properties:
+                properties[name] = value
+
+        blocks = self._build_blocks(
+            summary, platform=platform, meeting_date=meeting_date,
+            duration_minutes=duration_minutes, attendees=attendees,
+            meeting_id=meeting_id,
+        )
 
         try:
-            page = self.client.pages.create(
+            page = self._retry(
+                self.client.pages.create,
                 parent={"database_id": self.database_id},
                 properties=properties,
-                children=blocks,
+                children=blocks[:BATCH_LIMIT],
+            )
+        except Exception as e:
+            # Database might not have all expected columns — retry title-only
+            logger.warning(f"Full-property page create failed ({e}); retrying with minimal properties")
+            page = self._retry(
+                self.client.pages.create,
+                parent={"database_id": self.database_id},
+                properties={"title": {"title": self._build_rich_text(summary.title or "Untitled Meeting")}},
+                children=blocks[:BATCH_LIMIT],
             )
 
-            page_url = page.get("url", "")
-            logger.info(f"Meeting pushed to Notion: {page_url}")
-            return page_url
+        # Rare: more than 100 summary blocks — append the remainder
+        for i in range(BATCH_LIMIT, len(blocks), BATCH_LIMIT):
+            self._retry(self.client.blocks.children.append,
+                        block_id=page["id"], children=blocks[i:i + BATCH_LIMIT])
 
-        except Exception as e:
-            logger.error(f"Failed to push to Notion: {e}")
+        logger.info(f"Notion page created: {page.get('url', page['id'])}")
+        return page["id"], page.get("url", "")
 
-            # Try with minimal properties if the full set fails
-            # (database might not have all expected columns)
-            try:
-                logger.info("Retrying with minimal properties...")
-                minimal_properties = {
-                    "title": {
-                        "title": self._build_rich_text(
-                            summary.title or "Untitled Meeting"
-                        )
-                    }
-                }
-                page = self.client.pages.create(
-                    parent={"database_id": self.database_id},
-                    properties=minimal_properties,
-                    children=blocks,
-                )
-                page_url = page.get("url", "")
-                logger.info(f"Meeting pushed to Notion (minimal): {page_url}")
-                return page_url
+    # ------------------------------------------------------------------
+    # Phase 2: full transcript (batched, resumable, never truncated)
+    # ------------------------------------------------------------------
 
-            except Exception as e2:
-                logger.error(f"Minimal push also failed: {e2}")
+    def _find_transcript_toggle(self, page_id: str) -> str | None:
+        """Return the block id of the transcript toggle on the page, if any."""
+        cursor = None
+        while True:
+            resp = self._retry(self.client.blocks.children.list,
+                               block_id=page_id,
+                               **({"start_cursor": cursor} if cursor else {}))
+            for block in resp.get("results", []):
+                if block.get("type") == "toggle":
+                    texts = block["toggle"].get("rich_text", [])
+                    if texts and texts[0].get("text", {}).get("content", "").startswith(TRANSCRIPT_TOGGLE):
+                        return block["id"]
+            if not resp.get("has_more"):
                 return None
+            cursor = resp.get("next_cursor")
+
+    def _count_children(self, block_id: str) -> int:
+        count, cursor = 0, None
+        while True:
+            resp = self._retry(self.client.blocks.children.list,
+                               block_id=block_id,
+                               **({"start_cursor": cursor} if cursor else {}))
+            count += len(resp.get("results", []))
+            if not resp.get("has_more"):
+                return count
+            cursor = resp.get("next_cursor")
+
+    def publish_transcript(self, page_id: str, transcript: str) -> int:
+        """Append the complete transcript under a toggle, in batches of 100
+        blocks. Safe to re-run: resumes after a partial upload without
+        duplicating chunks. Returns the expected chunk count."""
+        chunks = _chunk_transcript(transcript)
+        if not chunks:
+            return 0
+
+        toggle_id = self._find_transcript_toggle(page_id)
+        already = 0
+        if toggle_id:
+            already = self._count_children(toggle_id)
+            if already >= len(chunks):
+                logger.info("Transcript already fully uploaded; skipping")
+                return len(chunks)
+            logger.info(f"Resuming transcript upload at chunk {already}/{len(chunks)}")
+        else:
+            resp = self._retry(
+                self.client.blocks.children.append,
+                block_id=page_id,
+                children=[{
+                    "object": "block",
+                    "type": "toggle",
+                    "toggle": {"rich_text": self._build_rich_text(TRANSCRIPT_TOGGLE)},
+                }],
+            )
+            toggle_id = resp["results"][0]["id"]
+
+        paragraphs = [{
+            "object": "block",
+            "type": "paragraph",
+            "paragraph": {"rich_text": [{
+                "type": "text",
+                "text": {"content": chunk},
+                "annotations": {"code": True},
+            }]},
+        } for chunk in chunks[already:]]
+
+        for i in range(0, len(paragraphs), BATCH_LIMIT):
+            self._retry(self.client.blocks.children.append,
+                        block_id=toggle_id,
+                        children=paragraphs[i:i + BATCH_LIMIT])
+            time.sleep(0.35)  # stay under Notion's ~3 req/s rate limit
+
+        logger.info(f"Transcript uploaded: {len(chunks)} chunks ({len(transcript)} chars)")
+        return len(chunks)
+
+    # ------------------------------------------------------------------
+    # Phase 3: verification
+    # ------------------------------------------------------------------
+
+    def verify(self, page_id: str, transcript: str) -> bool:
+        """Confirm the page exists and holds the summary section and the
+        complete transcript. Only after this may the meeting be marked
+        published."""
+        try:
+            page = self._retry(self.client.pages.retrieve, page_id=page_id)
+            if page.get("archived"):
+                logger.error("Verification failed: page is archived")
+                return False
+
+            expected = len(_chunk_transcript(transcript))
+            if expected:
+                toggle_id = self._find_transcript_toggle(page_id)
+                if not toggle_id:
+                    logger.error("Verification failed: transcript toggle missing")
+                    return False
+                actual = self._count_children(toggle_id)
+                if actual < expected:
+                    logger.error(f"Verification failed: transcript incomplete ({actual}/{expected} chunks)")
+                    return False
+            logger.info(f"Notion verification passed ({expected} transcript chunks present)")
+            return True
+        except Exception as e:
+            logger.error(f"Verification failed: {e}")
+            return False

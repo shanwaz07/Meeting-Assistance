@@ -206,6 +206,126 @@ class TestOrcaSummarizer(unittest.TestCase):
             s.summarize("[00:01] hello", "T", transcript_path=__file__)
 
 
+class _FakeNotionClient:
+    """In-memory stand-in for notion_client.Client (pages + block children)."""
+
+    PAGE_SIZE = 100  # Notion children.list page size
+
+    def __init__(self):
+        import types
+        self.create_calls = 0
+        self._pages = {}    # page_id -> dict
+        self._children = {} # block_id -> list[block dict]
+        self._next = 0
+
+        self.pages = types.SimpleNamespace(create=self._page_create,
+                                           retrieve=self._page_retrieve)
+        self.blocks = types.SimpleNamespace(
+            children=types.SimpleNamespace(append=self._append, list=self._list))
+
+    def _new_id(self, prefix):
+        self._next += 1
+        return f"{prefix}-{self._next}"
+
+    def _page_create(self, parent=None, properties=None, children=None):
+        self.create_calls += 1
+        pid = self._new_id("page")
+        self._pages[pid] = {"id": pid, "url": f"https://notion.so/{pid}", "archived": False}
+        self._children[pid] = []
+        if children:
+            self._append(block_id=pid, children=children)
+        return self._pages[pid]
+
+    def _page_retrieve(self, page_id=None):
+        if page_id not in self._pages:
+            raise KeyError(f"no page {page_id}")
+        return self._pages[page_id]
+
+    def _append(self, block_id=None, children=None):
+        stored = []
+        for block in children:
+            b = dict(block)
+            b["id"] = self._new_id("blk")
+            self._children.setdefault(b["id"], [])
+            self._children.setdefault(block_id, []).append(b)
+            stored.append(b)
+        return {"results": stored}
+
+    def _list(self, block_id=None, start_cursor=None):
+        kids = self._children.get(block_id, [])
+        start = int(start_cursor or 0)
+        page = kids[start:start + self.PAGE_SIZE]
+        has_more = start + self.PAGE_SIZE < len(kids)
+        return {"results": page, "has_more": has_more,
+                "next_cursor": str(start + self.PAGE_SIZE) if has_more else None}
+
+
+class TestNotionPusher(unittest.TestCase):
+    def setUp(self):
+        import notion_pusher
+        from notion_pusher import NotionPusher
+        patch.object(notion_pusher.time, "sleep", lambda s: None).start()
+        self.addCleanup(patch.stopall)
+        self.fake = _FakeNotionClient()
+        self.pusher = NotionPusher(client=self.fake)
+
+    def _page(self):
+        pid, url = self.pusher.ensure_page(
+            make_summary(), platform="zoom", meeting_id="m1",
+            attendees=["a@x.com"], duration_minutes=65)
+        return pid, url
+
+    def test_ensure_page_creates_then_reuses(self):
+        pid, url = self._page()
+        self.assertEqual(self.fake.create_calls, 1)
+        pid2, _ = self.pusher.ensure_page(make_summary(), meeting_id="m1", page_id=pid)
+        self.assertEqual(pid2, pid)
+        self.assertEqual(self.fake.create_calls, 1)  # no duplicate
+
+    def test_long_transcript_not_truncated(self):
+        # 205 chunks = 410K chars; the old code truncated at 100 blocks
+        pid, _ = self._page()
+        transcript = "x" * (205 * 2000)
+        n = self.pusher.publish_transcript(pid, transcript)
+        self.assertEqual(n, 205)
+        self.assertTrue(self.pusher.verify(pid, transcript))
+
+    def test_partial_upload_resumes_without_duplicates(self):
+        pid, _ = self._page()
+        transcript = "y" * (150 * 2000)
+        # Simulate a crash: toggle + only 40 chunks uploaded
+        from notion_pusher import _chunk_transcript
+        resp = self.fake._append(block_id=pid, children=[{
+            "object": "block", "type": "toggle",
+            "toggle": {"rich_text": [{"type": "text", "text": {"content": "Full transcript"}}]},
+        }])
+        toggle_id = resp["results"][0]["id"]
+        self.fake._append(block_id=toggle_id, children=[
+            {"object": "block", "type": "paragraph",
+             "paragraph": {"rich_text": [{"type": "text", "text": {"content": c}}]}}
+            for c in _chunk_transcript(transcript)[:40]
+        ])
+
+        n = self.pusher.publish_transcript(pid, transcript)
+        self.assertEqual(n, 150)
+        self.assertEqual(len(self.fake._children[toggle_id]), 150)  # not 190
+        self.assertTrue(self.pusher.verify(pid, transcript))
+
+    def test_verify_fails_on_incomplete_transcript(self):
+        pid, _ = self._page()
+        self.pusher.publish_transcript(pid, "z" * 2000)
+        self.assertFalse(self.pusher.verify(pid, "z" * 6000))  # expects 3 chunks
+
+    def test_blocks_mark_unspecified_owner_and_deadline(self):
+        summary = make_summary(action_items=[{"task": "Do thing"}])
+        blocks = self.pusher._build_blocks(summary, platform="zoom", attendees=None)
+        text = json.dumps(blocks)
+        self.assertIn("owner: Not specified", text)
+        self.assertIn("due: Not specified", text)
+        self.assertIn("Attendees: Not specified", text)
+        self.assertIn("Meeting information", text)
+
+
 class _StubRecorder:
     def __init__(self):
         self.is_recording = False
@@ -225,13 +345,30 @@ class _StubRecorder:
 
 
 class _StubNotion:
-    def __init__(self, url="https://notion.so/ok"):
-        self.url = url
-        self.pushed = []
+    """Mirrors NotionPusher's two-phase API."""
 
-    def push_meeting(self, **kw):
-        self.pushed.append(kw)
-        return self.url
+    def __init__(self):
+        self.created = []       # meeting_ids that triggered a page create
+        self.transcripts = []   # page_ids that received a transcript
+        self.fail_create = False
+        self.fail_verify = False
+
+    def ensure_page(self, summary, platform="unknown", meeting_date=None,
+                    duration_minutes=None, attendees=None, meeting_id="",
+                    page_id=None):
+        if self.fail_create:
+            raise RuntimeError("notion down")
+        if page_id:
+            return page_id, "https://notion.so/ok"
+        self.created.append(meeting_id)
+        return f"pg-{len(self.created)}", "https://notion.so/ok"
+
+    def publish_transcript(self, page_id, transcript):
+        self.transcripts.append(page_id)
+        return 1
+
+    def verify(self, page_id, transcript):
+        return not self.fail_verify
 
 
 class _StubSummarizer:
@@ -286,18 +423,21 @@ class TestAgentPipeline(unittest.TestCase):
         row = self.agent.store.get_meeting(m.id)
         self.assertEqual(row["status"], "published")
         self.assertEqual(self.agent.summarizer.calls, 1)
-        self.assertEqual(len(self.agent.notion.pushed), 1)
+        self.assertEqual(len(self.agent.notion.created), 1)
+        self.assertEqual(len(self.agent.notion.transcripts), 1)
+        self.assertTrue(row["notion_page_id"])
 
         # Re-running must not duplicate Notion pages or summaries
         self.assertTrue(self.agent.process_stored_meeting(m.id))
         self.assertEqual(self.agent.summarizer.calls, 1)
-        self.assertEqual(len(self.agent.notion.pushed), 1)
+        self.assertEqual(len(self.agent.notion.created), 1)
+        self.assertEqual(len(self.agent.notion.transcripts), 1)
 
     def test_notion_failure_keeps_local_data_and_is_retryable(self):
         m = make_meeting()
         self.agent.store.upsert_meeting(m, status="recorded")
         self.agent.store.set_transcript(m.id, "[00:01] hello", "")
-        self.agent.notion.url = None  # simulate Notion outage
+        self.agent.notion.fail_create = True  # simulate Notion outage
 
         self.assertFalse(self.agent.process_stored_meeting(m.id))
         row = self.agent.store.get_meeting(m.id)
@@ -306,9 +446,30 @@ class TestAgentPipeline(unittest.TestCase):
         self.assertTrue(row["summary_json"])  # summary persisted locally
 
         # Retry after Notion recovers: summary is reused, only publish runs
-        self.agent.notion.url = "https://notion.so/retry"
+        self.agent.notion.fail_create = False
         self.assertTrue(self.agent.process_stored_meeting(m.id))
         self.assertEqual(self.agent.summarizer.calls, 1)  # not re-summarized
+        self.assertEqual(self.agent.store.get_meeting(m.id)["status"], "published")
+
+    def test_verify_failure_recovers_on_same_page(self):
+        """Partial publish: page created but verification fails (e.g. crash
+        mid-transcript). Retry must reuse the SAME page, never duplicate."""
+        m = make_meeting()
+        self.agent.store.upsert_meeting(m, status="recorded")
+        self.agent.store.set_transcript(m.id, "[00:01] hello", "")
+        self.agent.notion.fail_verify = True
+
+        self.assertFalse(self.agent.process_stored_meeting(m.id))
+        row = self.agent.store.get_meeting(m.id)
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("verification", row["error"])
+        self.assertTrue(row["notion_page_id"])  # page recorded before failure
+        self.assertEqual(len(self.agent.notion.created), 1)
+
+        self.agent.notion.fail_verify = False
+        self.assertTrue(self.agent.process_stored_meeting(m.id))
+        # No second page created: the stored page_id was reused
+        self.assertEqual(len(self.agent.notion.created), 1)
         self.assertEqual(self.agent.store.get_meeting(m.id)["status"], "published")
 
     def test_summarization_failure_marks_failed(self):
@@ -324,7 +485,7 @@ class TestAgentPipeline(unittest.TestCase):
         row = self.agent.store.get_meeting(m.id)
         self.assertEqual(row["status"], "failed")
         self.assertIn("summarization", row["error"])
-        self.assertEqual(len(self.agent.notion.pushed), 0)
+        self.assertEqual(len(self.agent.notion.created), 0)
 
 
 if __name__ == "__main__":

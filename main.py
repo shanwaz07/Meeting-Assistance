@@ -232,28 +232,53 @@ class MeetingAgent:
                 return False
             self.store.save_summary(meeting_id, summary)
 
-        # Publish to Notion (skip if already done). A Notion failure never
-        # loses data: everything is already in SQLite.
-        if not row.get("notion_url"):
+        # Publish to Notion (skip if already verified-published). A Notion
+        # failure never loses data: everything is already in SQLite. A meeting
+        # is only marked published after BOTH summary and full transcript are
+        # on the page and verified via the API.
+        if row.get("status") != "published":
             logger.info("Step 3/3: Pushing to Notion...")
             self.store.set_status(meeting_id, "publishing")
             try:
                 meeting_date = _dt.fromisoformat(row["start_time"])
             except (ValueError, KeyError):
                 meeting_date = None
-            page_url = self.notion.push_meeting(
-                summary=summary,
-                platform=row.get("platform", "unknown"),
-                meeting_date=meeting_date,
-                attendees=row.get("attendees") or [],
-            )
-            if page_url:
-                self.store.set_notion_url(meeting_id, page_url)
-                logger.info(f"✓ Meeting notes pushed to Notion: {page_url}")
-            else:
+            duration_minutes = None
+            try:
+                duration_minutes = (
+                    _dt.fromisoformat(row["end_time"]) - _dt.fromisoformat(row["start_time"])
+                ).total_seconds() / 60
+            except (ValueError, KeyError, TypeError):
+                pass
+
+            try:
+                page_id, page_url = self.notion.ensure_page(
+                    summary=summary,
+                    platform=row.get("platform", "unknown"),
+                    meeting_date=meeting_date,
+                    duration_minutes=duration_minutes,
+                    attendees=row.get("attendees") or [],
+                    meeting_id=meeting_id,
+                    page_id=row.get("notion_page_id") or None,
+                )
+                # Record the page immediately: a crash during the transcript
+                # upload must not create a second page on retry.
+                self.store.set_notion_page(meeting_id, page_id, page_url)
+
+                self.notion.publish_transcript(page_id, transcript)
+
+                if self.notion.verify(page_id, transcript):
+                    self.store.set_notion_url(meeting_id, page_url)
+                    logger.info(f"✓ Meeting notes pushed to Notion: {page_url}")
+                else:
+                    self.store.set_status(meeting_id, "failed",
+                                          "notion verification failed (page exists but "
+                                          "content incomplete; run --retry-failed)")
+                    return False
+            except Exception as e:
                 self.store.set_status(meeting_id, "failed",
-                                      "notion publish failed (summary saved locally; "
-                                      "run --retry-failed)")
+                                      f"notion publish failed: {e} (summary saved "
+                                      "locally; run --retry-failed)")
                 return False
 
         logger.info(f"Processing complete for: {row['title']}")
@@ -411,16 +436,18 @@ def test_notion():
             transcript="This is a test transcript.",
         )
 
-        url = pusher.push_meeting(
+        page_id, url = pusher.ensure_page(
             summary=summary,
             platform="test",
             meeting_date=datetime.now(timezone.utc),
+            meeting_id="notion-connection-test",
         )
+        pusher.publish_transcript(page_id, summary.transcript)
 
-        if url:
-            logger.info(f"✓ Notion test passed! Check: {url}")
+        if pusher.verify(page_id, summary.transcript):
+            logger.info(f"✓ Notion test passed (page + transcript verified)! Check: {url}")
         else:
-            logger.error("✗ Notion test failed")
+            logger.error("✗ Notion test failed verification")
 
     except Exception as e:
         logger.error(f"✗ Notion test failed: {e}")

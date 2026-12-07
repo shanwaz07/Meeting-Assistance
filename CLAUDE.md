@@ -37,7 +37,7 @@ calendar_watcher → audio_recorder → transcriber (Whisper) → orca_summarize
 3. `transcriber.py` — `Transcriber` (Whisper API, auto-splits >25MB files), `DiarizingTranscriber` (optional WhisperX), and `Summarizer` (OpenAI GPT fallback). `MeetingSummary` dataclass is the shared summary type.
 4. `orca_summarizer.py` — Default summarizer. Shells out to the Orca CLI: `orca agent launch --agent claude --prompt … --json` (prompt points at the transcript file), polls `orca agent read orca_session_id:<id> --json` until `state == "done"`, then parses + schema-validates the JSON reply (`validate_summary_dict`). Requires the Orca app running; `main.initialize()` falls back to GPT if unavailable.
 5. `meeting_store.py` — SQLite + FTS5. Pipeline states persisted per stage: `recorded → transcribing → transcribed → summarizing → summarized → publishing → published | failed` (+ `error` text). FTS index is maintained by triggers (never write `meetings_fts` manually). All writes use UPSERT, not `INSERT OR REPLACE` (stable rowids for FTS).
-6. `notion_pusher.py` — Creates a Notion page: summary, decisions, action items (to-dos), risks/blockers, unresolved questions, discussion topics, follow-up, transcript in a collapsed toggle. Falls back to minimal properties on schema mismatch.
+6. `notion_pusher.py` — Two-phase, retry-safe publishing: `ensure_page()` (creates or reuses the page by stored `notion_page_id`; meeting info + summary + decisions + action items + risks + unresolved questions sections; unknown owner/deadline/attendees marked "Not specified"), `publish_transcript()` (FULL transcript under a toggle, batched ≤100 blocks per append, resumes a partial upload without duplicating), `verify()` (API-checks page + all transcript chunks; only then is the meeting marked `published`). All calls retry with backoff. Falls back to minimal properties on schema mismatch.
 7. `mcp_server.py` — FastMCP stdio server, 11 tools, reads only the local DB (no LLM calls). Import shim supports both `mcp` 1.x (`fastmcp`) and 2.x (`mcpserver`).
 8. `config.py` — Singleton `Config` from `.env` via `python-dotenv`.
 
@@ -55,7 +55,8 @@ calendar_watcher → audio_recorder → transcriber (Whisper) → orca_summarize
 - Whisper API has a 25MB limit; `Transcriber._transcribe_large_file()` splits via `_transcribe_single()` to avoid recursion
 - Orca summarization transcripts are passed by file path, never argv (Windows ~32KB argv cap)
 - Validate Orca agent output with `validate_summary_dict` before saving; reject on schema violations
-- Notion rich text blocks: 2000-char limit (transcript chunked); toggles: 100 children max
+- Notion rich text blocks: 2000-char limit (transcript chunked); max 100 children per API call — long transcripts are appended to the toggle in multiple batched calls, never truncated
+- `main.process_stored_meeting` records `notion_page_id` via `store.set_notion_page` immediately after page creation and BEFORE the transcript upload: a crash mid-publish must reuse that page on retry, never create a duplicate
 - GPT fallback truncates transcripts at 120,000 characters
 - Microsoft Graph auth: MSAL device flow, cached tokens; Google: OAuth2 `credentials.json`/`token.json`, refresh failures fall back to interactive re-auth (never crash silently — startup used to die unlogged here)
 - Logging must not assume a console exists (`--install-service` runs hidden; stdout handler is optional)

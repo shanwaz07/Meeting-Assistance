@@ -26,6 +26,7 @@ _MIGRATIONS = [
     "ALTER TABLE meetings ADD COLUMN summary_json TEXT DEFAULT ''",
     "ALTER TABLE meetings ADD COLUMN unresolved_questions TEXT DEFAULT '[]'",
     "ALTER TABLE meetings ADD COLUMN risks_blockers TEXT DEFAULT '[]'",
+    "ALTER TABLE meetings ADD COLUMN notion_page_id TEXT DEFAULT ''",
 ]
 
 
@@ -197,7 +198,18 @@ class MeetingStore:
         self._conn.commit()
         logger.info(f"Summary saved to local DB for meeting {meeting_id}")
 
+    def set_notion_page(self, meeting_id: str, page_id: str, url: str) -> None:
+        """Record the Notion page as soon as it exists (BEFORE the transcript
+        upload), so a crash mid-publish can never create a duplicate page.
+        Does not mark the meeting published."""
+        self._conn.execute(
+            "UPDATE meetings SET notion_page_id = ?, notion_url = ? WHERE id = ?",
+            (page_id, url, meeting_id),
+        )
+        self._conn.commit()
+
     def set_notion_url(self, meeting_id: str, url: str) -> None:
+        """Mark the meeting published (call only after verification)."""
         self._conn.execute(
             "UPDATE meetings SET notion_url = ?, status = 'published', error = '' WHERE id = ?",
             (url, meeting_id),

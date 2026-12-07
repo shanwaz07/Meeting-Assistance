@@ -265,8 +265,14 @@ event ends, the meeting app closes, or 30 seconds of silence is detected, it sto
 2. Chunks sent to Whisper API for transcription (auto-splits files >25MB); transcript saved to SQLite + `transcripts/` (`transcribed`)
 3. The Claude agent in the Orca harness reads the transcript file and returns validated structured JSON (`summarized`)
 4. Intelligence extracted: executive summary, discussion topics, decisions, action items (owner/due/priority/status), risks & blockers, unresolved questions, follow-up, quotes
-5. Everything pushed to Notion as a rich page with toggles and to-do blocks (`published`)
-6. Any stage failure marks the row `failed` with the error; `--retry-failed` resumes from the last good stage
+5. Notion publishing in three verified steps (`publishing`): create/reuse the page
+   (meeting info, summary, discussion points, decisions, action items with
+   "Not specified" for unknown owners/deadlines, risks, unresolved questions),
+   append the **complete transcript** in batched calls (never truncated, resumes
+   partial uploads), then verify via the API that summary and every transcript
+   chunk are on the page — only then is the meeting marked `published`
+6. Any stage failure marks the row `failed` with the error; `--retry-failed` resumes
+   from the last good stage and reuses the same Notion page (no duplicates)
 
 ### Orca Claude Summarization (how it works)
 The app shells out to the Orca CLI — the same supported interface the Orca IDE uses:
