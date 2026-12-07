@@ -92,6 +92,8 @@ class PetPipeline:
         self._monitor_stop = threading.Event()
         self._monitor: threading.Thread | None = None
         self.monitoring = False
+        self._detect_stop = threading.Event()
+        self.local_detection = False
         self.agent_paused = False
         self.ready = False
         threading.Thread(target=self._init_agent, daemon=True).start()
@@ -153,7 +155,7 @@ class PetPipeline:
 
     # -- controls ----------------------------------------------------------
 
-    def start_assist(self) -> str | None:
+    def start_assist(self, title_prefix="Assisted Call") -> str | None:
         """Start on-demand recording. Returns an error string or None."""
         if not self.ready:
             return "Agent is still starting up"
@@ -164,7 +166,7 @@ class PetPipeline:
         now = datetime.now(timezone.utc)
         mid = f"manual_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         self.current_meeting_id = mid
-        self.current_title = f"Assisted Call {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+        self.current_title = f"{title_prefix} {datetime.now().strftime('%Y-%m-%d %H:%M')}"
         self._chunk_texts, self._chunk_offsets = {}, {}
 
         meeting = Meeting(id=mid, title=self.current_title, start=now,
@@ -178,9 +180,12 @@ class PetPipeline:
         return None
 
     def stop_assist(self):
-        if not (self.recorder and (self.recorder.is_recording or self.current_meeting_id)):
+        if not self.recorder:
             return
-        mid = self.current_meeting_id
+        # Claim the meeting id atomically so a second call is a no-op.
+        mid, self.current_meeting_id = self.current_meeting_id, None
+        if not mid:
+            return
         threading.Thread(target=self._finish, args=(mid,), daemon=True).start()
 
     def _finish(self, mid):
@@ -199,7 +204,6 @@ class PetPipeline:
         if not transcript:
             store.set_status(mid, "failed", "no audio captured")
             self._emit("state", state="error", detail="no audio captured")
-            self.current_meeting_id = None
             return
 
         tpath = self.agent._save_transcript_file(mid, transcript)
@@ -207,7 +211,6 @@ class PetPipeline:
         self._emit("state", state="processing", detail="summarizing + publishing…")
         ok = self.agent.process_stored_meeting(mid)
         row = store.get_meeting(mid)
-        self.current_meeting_id = None
         if ok:
             self._emit("state", state="completed", detail="published to Notion")
         else:
@@ -280,6 +283,65 @@ class PetPipeline:
                 logger.error(f"Monitor loop error: {e}")
             self._monitor_stop.wait(config.POLL_INTERVAL)
 
+    # -- local Teams-call detection (no calendar, no Graph API) -------------
+
+    def set_local_detection(self, on: bool) -> str | None:
+        if on == self.local_detection:
+            return None
+        if not on:
+            self._detect_stop.set()
+            self.local_detection = False
+            self._emit("state", state="idle", detail="call detection off")
+            return None
+        if not self.ready:
+            return "Agent is still starting up"
+        try:
+            from teams_call_watcher import find_device_id
+            dev = find_device_id("Microsoft Teams Audio")
+        except Exception as e:
+            return f"CoreAudio unavailable: {e}"
+        if dev is None:
+            return ("No 'Microsoft Teams Audio' device found. Start Teams "
+                    "once (it installs its audio device), then retry.")
+        self._detect_stop.clear()
+        threading.Thread(target=self._detect_loop, args=(dev,),
+                         daemon=True).start()
+        self.local_detection = True
+        self._emit("state", state="listening", detail="watching for Teams calls")
+        return None
+
+    def _detect_loop(self, dev):
+        from teams_call_watcher import device_is_running, find_device_id
+        quiet = 0
+        while not self._detect_stop.is_set():
+            try:
+                running = device_is_running(dev)
+            except OSError:
+                dev = find_device_id("Microsoft Teams Audio")
+                if dev is None:
+                    self.local_detection = False
+                    self._emit("state", state="error",
+                               detail="Teams audio device disappeared")
+                    return
+                continue
+            in_flight = self.current_meeting_id is not None
+            recording = self.recorder.is_recording
+            if in_flight and not recording:
+                # Recorder auto-stopped (silence) — finish processing so the
+                # next call never clobbers this meeting's chunks.
+                self.stop_assist()
+            elif running and not in_flight and not self.agent_paused:
+                logger.info("Teams call detected — starting assisted recording")
+                self.start_assist(title_prefix="Teams Call")
+            elif not running and in_flight and recording:
+                quiet += 1
+                if quiet >= 3:  # ~15s idle = call over
+                    logger.info("Teams call ended — stopping recording")
+                    self.stop_assist()
+            if running:
+                quiet = 0
+            self._detect_stop.wait(5)
+
     # -- status -------------------------------------------------------------
 
     def status(self) -> dict:
@@ -291,6 +353,7 @@ class PetPipeline:
             "chunks": len(self.recorder.recorded_files) if self.recorder else 0,
             "transcript_chars": len(self.live_transcript),
             "monitoring": self.monitoring,
+            "local_detection": self.local_detection,
             "agent_paused": self.agent_paused,
             "summarizer": type(self.agent.summarizer).__name__ if self.ready else "-",
         }
@@ -416,6 +479,10 @@ class PetApp:
         m.add_cascade(label="Notion", menu=notion)
 
         agent = tk.Menu(m, tearoff=0)
+        agent.add_command(label="Enable Call Detection (no calendar)",
+                          command=lambda: self.cmd_local_detect(True))
+        agent.add_command(label="Disable Call Detection",
+                          command=lambda: self.cmd_local_detect(False))
         agent.add_command(label="Enable Meeting Monitoring", command=lambda: self.cmd_monitor(True))
         agent.add_command(label="Disable Meeting Monitoring", command=lambda: self.cmd_monitor(False))
         agent.add_command(label="Pause Agent", command=lambda: self.cmd_pause_agent(True))
@@ -458,6 +525,25 @@ class PetApp:
 
     def cmd_stop(self):
         self.pipeline.stop_assist()
+
+    def cmd_local_detect(self, on):
+        from tkinter import messagebox
+        if on and not messagebox.askyesno(
+                "Enable local call detection?",
+                "The pet will watch the 'Microsoft Teams Audio' device and "
+                "automatically record whenever a Teams call is active on this "
+                "Mac — no calendar access needed.\n\n"
+                "Recording may require the other participants' consent under "
+                "your local law and organization policy.\n\nEnable?",
+                parent=self.root):
+            return
+        err = self.pipeline.set_local_detection(on)
+        if err:
+            self._msg("Call detection", err)
+        elif on:
+            self._msg("Call detection",
+                      "Watching for Teams calls. Recording starts when a call "
+                      "becomes active and stops ~15s after it ends.")
 
     def cmd_monitor(self, on):
         err = self.pipeline.set_monitoring(on)
@@ -677,6 +763,7 @@ class PetApp:
             f"Chunks captured:    {s['chunks']}",
             f"Live transcript:    {s['transcript_chars']} chars",
             f"Calendar monitor:   {s['monitoring']}",
+            f"Call detection:     {s['local_detection']}",
             f"Agent paused:       {s['agent_paused']}",
             f"Summarizer:         {s['summarizer']}",
         ]

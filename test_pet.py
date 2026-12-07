@@ -102,6 +102,8 @@ def make_pipeline(store, recorder, process_result=True):
     p._watcher = None
     p._monitor_stop = threading.Event()
     p.monitoring = False
+    p._detect_stop = threading.Event()
+    p.local_detection = False
     p.agent_paused = False
     return p
 
@@ -158,6 +160,73 @@ class TestPetPipelineFinish(unittest.TestCase):
 
         states = [d["state"] for k, d in iter_queue(p.events) if k == "state"]
         self.assertEqual(states[-1], "error")
+
+
+class TestStopAssistIdempotent(unittest.TestCase):
+    def test_second_stop_is_noop(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = MeetingStore(db_path=str(Path(tmp.name) / "t.db"))
+        self.addCleanup(store.close)
+        p = make_pipeline(store, _StubRecorder())
+        finishes = []
+        p._finish = lambda mid: finishes.append(mid)
+        p.current_meeting_id = "manual_x"
+
+        p.stop_assist()
+        p.stop_assist()  # must not start a second finish
+
+        import time
+        time.sleep(0.2)
+        self.assertEqual(finishes, ["manual_x"])
+        self.assertIsNone(p.current_meeting_id)
+
+
+class TestLocalDetection(unittest.TestCase):
+    """Drive one _detect_loop iteration per device state via a fake watcher."""
+
+    def _run_iterations(self, states, p):
+        import pet_app
+        import types
+        calls = {"start": [], "stop": []}
+        p.start_assist = lambda title_prefix="Assisted Call": (
+            calls["start"].append(title_prefix),
+            setattr(p.recorder, "is_recording", True),
+            setattr(p, "current_meeting_id", "auto_1"))[0]
+        real_stop = []
+        p.stop_assist = lambda: (calls["stop"].append(1),
+                                 setattr(p.recorder, "is_recording", False),
+                                 setattr(p, "current_meeting_id", None))[0]
+        it = iter(states)
+
+        def fake_running(dev):
+            try:
+                return next(it)
+            except StopIteration:
+                p._detect_stop.set()
+                return False
+
+        fake = types.SimpleNamespace(device_is_running=fake_running,
+                                     find_device_id=lambda name: 1)
+        with patch.dict("sys.modules", {"teams_call_watcher": fake}):
+            p._detect_stop.clear()
+            # don't actually sleep 5s per tick
+            orig_wait = p._detect_stop.wait
+            p._detect_stop.wait = lambda t=None: orig_wait(0.01)
+            p._detect_loop(1)
+        return calls
+
+    def test_call_start_and_end(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = MeetingStore(db_path=str(Path(tmp.name) / "t.db"))
+        self.addCleanup(store.close)
+        p = make_pipeline(store, _StubRecorder())
+        # idle, call starts, stays, ends; 3 quiet ticks → stop
+        calls = self._run_iterations(
+            [False, True, True, False, False, False], p)
+        self.assertEqual(calls["start"], ["Teams Call"])
+        self.assertEqual(len(calls["stop"]), 1)
 
 
 def iter_queue(q):
