@@ -392,11 +392,9 @@ class PetApp:
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.topmost = True
-        try:
-            self.root.attributes("-transparent", True)
-            canvas_bg = "systemTransparent"
-        except tk.TclError:
-            canvas_bg = NAVY
+        # Tk 9 aqua accepts -transparent/systemTransparent but never clears the
+        # window, so frames and labels smear. Solid background repaints cleanly.
+        canvas_bg = NAVY
         # Video-derived mascot frames (assets/pet_frames); fall back to the
         # canvas-drawn character when absent.
         self.frames = []
@@ -421,6 +419,15 @@ class PetApp:
         self.canvas = tk.Canvas(self.root, width=self.W, height=self.H,
                                 bg=canvas_bg, highlightthickness=0)
         self.canvas.pack()
+
+        # macOS Tk can drop overrideredirect set before mapping (title bar
+        # reappears, e.g. under launchd); re-assert it on the mapped window.
+        self.root.update_idletasks()
+        self.root.withdraw()
+        self.root.overrideredirect(True)
+        self.root.deiconify()
+        # overrideredirect recreates the NSWindow: re-apply window attributes
+        self.root.attributes("-topmost", True)
 
         self.state = "starting"
         self.detail = ""
