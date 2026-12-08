@@ -34,6 +34,21 @@ logger = logging.getLogger("meeting-pet")
 
 PROJECT_DIR = Path(__file__).absolute().parent
 LOCK_FILE = PROJECT_DIR / ".pet.lock"
+PREFS_FILE = PROJECT_DIR / ".pet_prefs.json"
+
+
+def _load_prefs() -> dict:
+    try:
+        return json.loads(PREFS_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def _save_prefs(prefs: dict):
+    try:
+        PREFS_FILE.write_text(json.dumps(prefs))
+    except Exception:
+        pass
 
 # ---------------------------------------------------------------------------
 # Theme
@@ -395,20 +410,33 @@ class PetApp:
         # Tk 9 aqua accepts -transparent/systemTransparent but never clears the
         # window, so frames and labels smear. Solid background repaints cleanly.
         canvas_bg = NAVY
-        # Video-derived mascot frames (assets/pet_frames); fall back to the
-        # canvas-drawn character when absent.
+        # Video-derived mascot frames (assets/pet_frames). Preferred: a truly
+        # transparent AppKit overlay panel (background-free, resizable, floats
+        # over every Space). Fallbacks: Tk canvas frames, then the vector pet.
         self.frames = []
+        self.overlay = None
+        self._prefs = _load_prefs()
         frames_dir = PROJECT_DIR / "assets/pet_frames"
-        if frames_dir.exists():
+        paths = sorted(frames_dir.glob("frame_*.png")) if frames_dir.exists() else []
+        if paths:
             try:
-                self.frames = [tk.PhotoImage(file=str(p))
-                               for p in sorted(frames_dir.glob("frame_*.png"))]
-            except tk.TclError:
-                self.frames = []
+                from pet_overlay import PetOverlay
+                self.overlay = PetOverlay(paths, 150, self._overlay_click,
+                                          scale=self._prefs.get("scale", 1.0))
+            except Exception as e:
+                logger.warning(f"AppKit overlay unavailable, using Tk canvas: {e}")
+            if self.overlay:
+                n = len(paths)
+            else:
+                try:
+                    self.frames = [tk.PhotoImage(file=str(p)) for p in paths]
+                except tk.TclError:
+                    self.frames = []
+                n = len(self.frames)
+            if n:
+                self._seq = list(range(n)) + list(range(n - 2, 0, -1))  # ping-pong
+                self._fidx = 0
         if self.frames:
-            n = len(self.frames)
-            self._seq = list(range(n)) + list(range(n - 2, 0, -1))  # ping-pong loop
-            self._fidx = 0
             self.W = self.frames[0].width()
             self.H = self.frames[0].height() + 24
 
@@ -425,9 +453,14 @@ class PetApp:
         self.root.update_idletasks()
         self.root.withdraw()
         self.root.overrideredirect(True)
-        self.root.deiconify()
-        # overrideredirect recreates the NSWindow: re-apply window attributes
-        self.root.attributes("-topmost", True)
+        if self.overlay:
+            # The AppKit panel is the pet; Tk root stays hidden and only hosts
+            # the menu, dialogs and info windows.
+            pass
+        else:
+            self.root.deiconify()
+            # overrideredirect recreates the NSWindow: re-apply attributes
+            self.root.attributes("-topmost", True)
 
         self.state = "starting"
         self.detail = ""
@@ -519,7 +552,12 @@ class PetApp:
         agent.add_command(label="Don't Start at Login", command=lambda: self._login(False))
         m.add_cascade(label="Agent Controls", menu=agent)
 
+        size = tk.Menu(m, tearoff=0)
+        for pct in (60, 80, 100, 130, 160):
+            size.add_command(label=f"{pct}%",
+                             command=lambda p=pct: self.cmd_size(p / 100))
         m.add_separator()
+        m.add_cascade(label="Pet Size", menu=size)
         m.add_command(label="Toggle Always-on-Top", command=self.cmd_topmost)
         m.add_command(label="Hide for 5 Minutes", command=self.cmd_hide)
         m.add_command(label="Quit Meeting Pet", command=self.cmd_quit)
@@ -590,13 +628,22 @@ class PetApp:
 
     def cmd_topmost(self):
         self.topmost = not self.topmost
-        self.root.attributes("-topmost", self.topmost)
+        if self.overlay:
+            self.overlay.panel.setLevel_(25 if self.topmost else 0)
+        else:
+            self.root.attributes("-topmost", self.topmost)
 
     def cmd_hide(self):
-        self.root.withdraw()
-        self.root.after(5 * 60 * 1000, self.root.deiconify)
+        if self.overlay:
+            self.overlay.hide()
+            self.root.after(5 * 60 * 1000, self.overlay.show)
+        else:
+            self.root.withdraw()
+            self.root.after(5 * 60 * 1000, self.root.deiconify)
 
     def cmd_quit(self):
+        if self.overlay:
+            self.overlay.close()
         self.pipeline.shutdown()
         try:
             LOCK_FILE.unlink(missing_ok=True)
@@ -829,10 +876,37 @@ class PetApp:
         self.root.after(120, self._pump)
 
     def _draw(self):
-        if self.frames:
+        if self.overlay:
+            self._draw_overlay()
+        elif self.frames:
             self._draw_frames()
         else:
             self._draw_vector()
+
+    def _draw_overlay(self):
+        st = self.state
+        if st not in ("paused", "starting", "error"):
+            self._fidx = (self._fidx + 1) % len(self._seq)
+        rgb = {"error": (1.0, 0.30, 0.37), "recording": (1.0, 0.30, 0.37),
+               "completed": (0.18, 0.87, 0.49),
+               "paused": (1.0, 0.76, 0.30)}.get(st, (0.81, 0.89, 1.0))
+        self.overlay.render(self._seq[self._fidx], STATE_LABEL.get(st, st),
+                            rgb, st == "paused",
+                            st == "recording" and (self.tick % 10) < 6)
+
+    def _overlay_click(self, sx, sy):
+        x, y = self.overlay.tk_pointer_coords(sx, sy)
+        self.root.after(1, lambda: (self.menu.tk_popup(x, y),
+                                    self.menu.grab_release()))
+
+    def cmd_size(self, scale):
+        if not self.overlay:
+            self._msg("Pet size", "Resizing needs the transparent overlay "
+                                  "(pyobjc + assets/pet_frames).")
+            return
+        self.overlay.set_scale(scale)
+        self._prefs["scale"] = scale
+        _save_prefs(self._prefs)
 
     def _draw_frames(self):
         c = self.canvas
