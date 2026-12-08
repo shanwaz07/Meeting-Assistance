@@ -9,7 +9,7 @@ No sockets, no separate daemon: secure local communication is a function call.
 
 Usage:
   python pet_app.py                   # run the pet
-  python pet_app.py --install-app     # create ~/Applications/MeetingPet.app
+  python pet_app.py --install-app     # create ~/Applications/MeetingAssist.app
   python pet_app.py --install-login   # start at login (LaunchAgent)
   python pet_app.py --uninstall-login # remove login item
 """
@@ -388,7 +388,7 @@ class PetApp:
         import tkinter as tk
         self.tk = tk
         self.root = tk.Tk()
-        self.root.title("Meeting Pet")
+        self.root.title("MeetingAssist")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.topmost = True
@@ -890,19 +890,21 @@ class PetApp:
 # Install helpers
 # ---------------------------------------------------------------------------
 PLIST_PATH = Path.home() / "Library/LaunchAgents/com.meetingassistance.pet.plist"
-APP_PATH = Path.home() / "Applications/MeetingPet.app"
+APP_NAME = "MeetingAssist"
+APP_PATH = Path.home() / f"Applications/{APP_NAME}.app"
+LAUNCHER = APP_PATH / "Contents/MacOS" / APP_NAME
 
 
 def install_login() -> str:
-    python = PROJECT_DIR / ".venv/bin/python"
+    if not LAUNCHER.exists():
+        install_app()
     PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
     PLIST_PATH.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>com.meetingassistance.pet</string>
   <key>ProgramArguments</key><array>
-    <string>{python}</string>
-    <string>{PROJECT_DIR / 'pet_app.py'}</string>
+    <string>{LAUNCHER}</string>
   </array>
   <key>WorkingDirectory</key><string>{PROJECT_DIR}</string>
   <key>RunAtLoad</key><true/>
@@ -925,21 +927,27 @@ def install_app() -> str:
     (APP_PATH / "Contents/Info.plist").write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>MeetingPet</string>
+  <key>CFBundleName</key><string>{APP_NAME}</string>
   <key>CFBundleIdentifier</key><string>com.meetingassistance.pet</string>
-  <key>CFBundleExecutable</key><string>MeetingPet</string>
+  <key>CFBundleExecutable</key><string>{APP_NAME}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSUIElement</key><true/>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Meeting Pet records meeting audio you explicitly start recording.</string>
+  <string>{APP_NAME} records meeting audio you explicitly start recording.</string>
 </dict></plist>
 """)
-    launcher = macos / "MeetingPet"
-    launcher.write_text(f"""#!/bin/zsh
+    # A real copy of the python GUI stub named {APP_NAME}: the kernel takes the
+    # process name from the executed file, so ps/Activity Monitor show
+    # MeetingAssist instead of Python. Same dir as .venv/bin/python → venv applies.
+    import shutil
+    runtime = PROJECT_DIR / ".venv/bin" / APP_NAME
+    if not runtime.exists():
+        shutil.copy2(os.path.realpath(PROJECT_DIR / ".venv/bin/python"), runtime)
+    LAUNCHER.write_text(f"""#!/bin/zsh
 cd "{PROJECT_DIR}"
-exec "{PROJECT_DIR}/.venv/bin/python" pet_app.py
+exec "{runtime}" pet_app.py
 """)
-    launcher.chmod(0o755)
+    LAUNCHER.chmod(0o755)
     return f"Created {APP_PATH} — launch it from Finder or Spotlight"
 
 
