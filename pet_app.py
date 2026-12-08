@@ -397,6 +397,23 @@ class PetApp:
             canvas_bg = "systemTransparent"
         except tk.TclError:
             canvas_bg = NAVY
+        # Video-derived mascot frames (assets/pet_frames); fall back to the
+        # canvas-drawn character when absent.
+        self.frames = []
+        frames_dir = PROJECT_DIR / "assets/pet_frames"
+        if frames_dir.exists():
+            try:
+                self.frames = [tk.PhotoImage(file=str(p))
+                               for p in sorted(frames_dir.glob("frame_*.png"))]
+            except tk.TclError:
+                self.frames = []
+        if self.frames:
+            n = len(self.frames)
+            self._seq = list(range(n)) + list(range(n - 2, 0, -1))  # ping-pong loop
+            self._fidx = 0
+            self.W = self.frames[0].width()
+            self.H = self.frames[0].height() + 24
+
         self.root.update_idletasks()  # let Tk settle before measuring the screen
         screen_w = self.root.winfo_screenwidth()
         self.root.geometry(f"{self.W}x{self.H}+{max(40, screen_w - self.W - 40)}+80")
@@ -805,6 +822,41 @@ class PetApp:
         self.root.after(120, self._pump)
 
     def _draw(self):
+        if self.frames:
+            self._draw_frames()
+        else:
+            self._draw_vector()
+
+    def _draw_frames(self):
+        c = self.canvas
+        c.delete("all")
+        st = self.state
+        t = self.tick
+        if st not in ("paused", "starting", "error"):
+            self._fidx = (self._fidx + 1) % len(self._seq)
+        img = self.frames[self._seq[self._fidx]]
+        c.create_image(self.W // 2, 0, image=img, anchor="n")
+
+        if st == "recording":
+            r = 4 + ((t % 8) / 8) * 2
+            c.create_oval(self.W - 20 - r, 12 - r + 6, self.W - 20 + r, 12 + r + 6,
+                          fill=RED if (t % 10) < 6 else NAVY, outline=RED)
+        elif st == "completed":
+            c.create_line(self.W - 34, 18, self.W - 27, 25, self.W - 14, 8,
+                          fill=GREEN, width=4)
+        elif st == "error" and (t % 8) < 5:
+            c.create_line(self.W - 32, 8, self.W - 14, 26, fill=RED, width=4)
+            c.create_line(self.W - 14, 8, self.W - 32, 26, fill=RED, width=4)
+        if st == "paused":
+            c.create_rectangle(0, 0, self.W, self.H, fill=NAVY,
+                               stipple="gray50", outline="")
+
+        color = {"error": RED, "recording": RED, "completed": GREEN,
+                 "paused": AMBER}.get(st, TEXT)
+        c.create_text(self.W / 2, self.H - 11, text=STATE_LABEL.get(st, st),
+                      fill=color, font=("Helvetica", 11, "bold"))
+
+    def _draw_vector(self):
         import math
         c = self.canvas
         c.delete("all")
