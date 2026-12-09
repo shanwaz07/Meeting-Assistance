@@ -144,26 +144,33 @@ class MacAudioRecorder(AudioRecorder):
 
         logger.info(f"Recording chunk {chunk_index} → {filename.name}")
 
-        for _ in range(blocks_needed):
-            if self._stop_event.is_set():
-                break
+        try:
+            for _ in range(blocks_needed):
+                if self._stop_event.is_set():
+                    break
 
-            data, _overflowed = stream.read(blocksize)
+                data, _overflowed = stream.read(blocksize)
 
-            if self._pause_event.is_set():
-                continue  # keep the stream warm, drop the audio
+                if self._pause_event.is_set():
+                    continue  # keep the stream warm, drop the audio
 
-            frames.append(data.tobytes())
+                frames.append(data.tobytes())
 
-            rms = np.sqrt(np.mean(data.astype(np.float32) ** 2)) / 32768.0
-            if rms < silence_threshold:
-                silence_blocks += 1
-            else:
-                silence_blocks = 0
-            if silence_blocks >= max_silence_blocks:
-                logger.info("Extended silence detected — meeting may have ended")
-                self._stop_event.set()
-                break
+                rms = np.sqrt(np.mean(data.astype(np.float32) ** 2)) / 32768.0
+                if rms < silence_threshold:
+                    silence_blocks += 1
+                else:
+                    silence_blocks = 0
+                if silence_blocks >= max_silence_blocks:
+                    logger.info("Extended silence detected — meeting may have ended")
+                    self._stop_event.set()
+                    break
+        except Exception as e:
+            # Device vanished mid-chunk (Bluetooth headset off at call end,
+            # aggregate device reconfigured). Save what was captured instead
+            # of discarding up to a whole chunk of audio.
+            logger.error(f"Audio stream failed mid-chunk: {e}; saving partial chunk")
+            self._stop_event.set()
 
         if not frames:
             return None

@@ -12,6 +12,9 @@ __pycache__/
 recordings/
 transcripts/
 *.db
+*.db-shm
+*.db-wal
+*.db-journal
 
 # Logs
 *.log
@@ -34,3 +37,5 @@ ms_token_cache.json
 .pet_prefs.json
 meeting_pet.log
 .pet_crash.log
+*.db.migrated
+.claude/

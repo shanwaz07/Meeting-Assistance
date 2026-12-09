@@ -14,8 +14,28 @@ failure can be retried from the last good stage (see MeetingAgent.process_stored
 import json
 import logging
 import sqlite3
+import time
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def _migrate_legacy_db(new_path: Path, legacy: Path | None = None) -> None:
+    """One-time move of the DB out of the (cloud-synced) project folder.
+    Uses the sqlite backup API so a WAL journal is carried over safely."""
+    legacy = legacy or Path(__file__).absolute().parent / "meetings.db"
+    if new_path.exists() or not legacy.exists() or legacy == new_path:
+        return
+    new_path.parent.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(str(legacy))
+    dst = sqlite3.connect(str(new_path))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    legacy.rename(legacy.with_suffix(".db.migrated"))
+    logger.info(f"Migrated meeting DB out of the synced folder: {legacy} -> {new_path}")
 
 # Columns added after the initial release; applied via ALTER TABLE for old DBs
 _MIGRATIONS = [
@@ -35,6 +55,13 @@ class MeetingStore:
 
     def __init__(self, db_path: str = "meetings.db"):
         self.db_path = db_path
+        # Migrate the legacy project-dir DB only when opening the CONFIGURED
+        # database — never for arbitrary paths (tests open temp DBs; migrating
+        # the real DB into a temp dir would destroy it).
+        from config import config as _cfg
+        if Path(db_path).absolute() == Path(_cfg.DB_PATH).absolute():
+            _migrate_legacy_db(Path(db_path).absolute())
+        Path(db_path).absolute().parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -217,13 +244,51 @@ class MeetingStore:
         self._conn.commit()
 
     def get_incomplete(self) -> list[dict]:
-        """Meetings whose pipeline didn't reach 'published' (for retry)."""
+        """Meetings whose pipeline didn't reach 'published' (for retry).
+
+        'recording' rows are excluded: retrying one would settle a LIVE
+        recording as failed mid-flight. Crashed recordings are moved to
+        'recorded' by recover_stale_recordings() at startup, which makes
+        them retryable here."""
         rows = self._conn.execute("""
             SELECT * FROM meetings
-            WHERE status != '' AND status != 'published'
+            WHERE status NOT IN ('', 'published', 'recording')
             ORDER BY start_time DESC
         """).fetchall()
         return [self._hydrate(dict(r)) for r in rows]
+
+    def recover_stale_recordings(self, recordings_dir, stale_seconds: int = 600) -> int:
+        """Settle 'recording' rows left behind by a crash or forced quit.
+
+        A row is stale when no matching WAV has been written for
+        stale_seconds (a live recorder writes a chunk at least every
+        CHUNK_DURATION). Stale rows with audio on disk become 'recorded'
+        (retryable); ones without become 'failed'. Returns rows settled."""
+        # ponytail: mtime heuristic, not a liveness lease; raise stale_seconds if chunks exceed 10 min
+        rows = self._conn.execute(
+            "SELECT id FROM meetings WHERE status = 'recording'").fetchall()
+        settled = 0
+        now = time.time()
+        for (mid,) in rows:
+            wavs = sorted(Path(recordings_dir).glob(f"meeting_{mid}_*.wav"))
+            newest = max((w.stat().st_mtime for w in wavs), default=0)
+            if now - newest < stale_seconds:
+                continue  # probably still being written by a live recorder
+            if wavs:
+                self._conn.execute(
+                    "UPDATE meetings SET status='recorded', audio_files=?, "
+                    "error='recovered after interrupted recording' WHERE id=?",
+                    (json.dumps([str(w) for w in wavs]), mid))
+                logger.info(f"Recovered interrupted recording {mid} ({len(wavs)} chunks)")
+            else:
+                self._conn.execute(
+                    "UPDATE meetings SET status='failed', "
+                    "error='recording interrupted; no audio found on disk' WHERE id=?",
+                    (mid,))
+                logger.warning(f"Interrupted recording {mid}: no audio on disk")
+            settled += 1
+        self._conn.commit()
+        return settled
 
     # ------------------------------------------------------------------
     # Queries
@@ -287,8 +352,20 @@ class MeetingStore:
         rows = self._conn.execute(query, params).fetchall()
         return [self._hydrate(dict(row)) for row in rows]
 
-    def search_meetings(self, query: str, limit: int = 20) -> list[dict]:
+    @staticmethod
+    def _fts_quote(query: str) -> str:
+        """Quote each term so user text can never break FTS5 MATCH syntax."""
+        # ponytail: drops FTS5 operator support (AND/OR/NEAR); add a raw= flag if ever needed
+        return " ".join('"' + t.replace('"', '""') + '"' for t in query.split())
+
+    def search_meetings(self, query: str, limit: int = 20,
+                        column: str | None = None) -> list[dict]:
         """Full-text search across meeting transcripts and summaries."""
+        match = self._fts_quote(query)
+        if not match:
+            return []
+        if column:
+            match = f"{column} : ({match})"
         rows = self._conn.execute("""
             SELECT m.id, m.title, m.summary, m.platform, m.start_time,
                    m.notion_url, snippet(meetings_fts, 2, '<b>', '</b>', '...', 40) as match_snippet
@@ -297,7 +374,7 @@ class MeetingStore:
             WHERE meetings_fts MATCH ?
             ORDER BY rank
             LIMIT ?
-        """, (query, limit)).fetchall()
+        """, (match, limit)).fetchall()
 
         return [dict(row) for row in rows]
 

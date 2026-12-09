@@ -31,8 +31,14 @@ from pathlib import Path
 
 from config import config
 
-# Set up logging — stdout may be absent when launched hidden (pythonw/VBS)
-_handlers: list[logging.Handler] = [logging.FileHandler("meeting_agent.log", encoding="utf-8")]
+# Set up logging — stdout may be absent when launched hidden (pythonw/VBS).
+# Anchor the log to the project dir and open it lazily: an MCP host can launch
+# this module with an unwritable cwd (e.g. /), and an eager relative
+# FileHandler would die with PermissionError before argparse even runs.
+_handlers: list[logging.Handler] = [
+    logging.FileHandler(Path(__file__).absolute().parent / "meeting_agent.log",
+                        encoding="utf-8", delay=True)
+]
 try:
     _handlers.insert(
         0,
@@ -73,6 +79,12 @@ class MeetingAgent:
         self.store = None
         self.active_meeting = None
         self._processed_meetings: set[str] = set()
+        # Per-meeting locks: the pet's retry menu, _finish thread and monitor
+        # loop may all reach process_stored_meeting concurrently; without this
+        # two racers would each create a Notion page for the same meeting.
+        import threading
+        self._processing_locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
 
     def initialize(self, processing_only: bool = False):
         """Initialize components. processing_only skips calendar + recorder
@@ -140,6 +152,7 @@ class MeetingAgent:
         logger.info("Initializing local meeting store...")
         from meeting_store import MeetingStore
         self.store = MeetingStore(db_path=str(config.DB_PATH))
+        self.store.recover_stale_recordings(config.RECORDINGS_DIR)
 
         logger.info("All components initialized successfully!")
         if not processing_only:
@@ -191,6 +204,18 @@ class MeetingAgent:
         """Summarize + publish a meeting from its stored state. Idempotent:
         completed stages are skipped, so this is safe to call for retries.
         Returns True when the meeting reached 'published'."""
+        import threading
+        with self._locks_guard:
+            lock = self._processing_locks.setdefault(meeting_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            logger.info(f"Meeting {meeting_id} is already being processed; skipping")
+            return False
+        try:
+            return self._process_stored_meeting_locked(meeting_id)
+        finally:
+            lock.release()
+
+    def _process_stored_meeting_locked(self, meeting_id: str) -> bool:
         import json as _json
         from datetime import datetime as _dt
         from orca_summarizer import summary_from_dict
@@ -303,12 +328,23 @@ class MeetingAgent:
         return path
 
     def _cleanup_old_audio(self):
-        """Delete recordings older than AUDIO_RETENTION_DAYS (0 = keep forever)."""
+        """Delete recordings older than AUDIO_RETENTION_DAYS (0 = keep forever).
+
+        WAVs whose meeting has not reached 'transcribed' are kept: they are the
+        only recoverable copy for --retry-failed."""
         days = config.AUDIO_RETENTION_DAYS
         if days <= 0:
             return
+        done = ("transcribed", "summarizing", "summarized", "publishing", "published")
+        unfinished_prefixes = tuple(
+            f"meeting_{row['id']}_" for row in self.store._conn.execute(
+                "SELECT id FROM meetings WHERE status NOT IN (?,?,?,?,?)", done
+            ).fetchall()
+        )
         cutoff = time.time() - days * 86400
         for wav in config.RECORDINGS_DIR.glob("*.wav"):
+            if wav.name.startswith(unfinished_prefixes):
+                continue
             try:
                 if wav.stat().st_mtime < cutoff:
                     wav.unlink()
@@ -352,8 +388,13 @@ class MeetingAgent:
         elif meetings and not self.recorder.is_recording:
             meeting = meetings[0]  # Take the first active meeting
 
-            if meeting.id in self._processed_meetings:
-                # Already processed this meeting
+            # The DB check makes this survive restarts: _processed_meetings is
+            # memory-only, and re-recording a meeting that already holds a
+            # transcript/summary would overwrite it with stale state ('failed'
+            # rows are fair game — their first recording produced nothing).
+            row = self.store.get_meeting(meeting.id) if self.store else None
+            if meeting.id in self._processed_meetings or (
+                    row and row.get("status") not in ("", None, "failed")):
                 pass
             else:
                 logger.info(f"🎙 Meeting detected: {meeting.title}")

@@ -89,8 +89,10 @@ class Transcriber:
                 return response.text
 
         except Exception as e:
+            # A silent "" here published transcripts with invisible holes; fail the
+            # stage instead so --retry-failed re-transcribes from the kept WAVs.
             logger.error(f"Transcription failed for {audio_path.name}: {e}")
-            return ""
+            raise
 
     def _transcribe_large_file(self, audio_path: Path) -> str:
         """Split and transcribe files larger than 25MB."""
@@ -233,12 +235,10 @@ Transcript:
             return summary
 
         except Exception as e:
+            # Raise like OrcaSummarizer: returning an error-text summary used to be
+            # saved as 'summarized' and published, blocking every retry.
             logger.error(f"Summarization failed: {e}")
-            return MeetingSummary(
-                title=meeting_title,
-                summary=f"(Summarization failed: {e})",
-                transcript=transcript,
-            )
+            raise
 
 
 class DiarizingTranscriber:

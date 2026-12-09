@@ -294,18 +294,25 @@ class MicrosoftCalendarWatcher:
             "endDateTime": time_max,
             "$select": "subject,start,end,location,body,attendees,organizer,onlineMeeting",
             "$orderby": "start/dateTime",
+            "$top": 50,
         }
 
+        events = []
         try:
-            response = requests.get(url, headers=headers, params=params)
-            response.raise_for_status()
-            data = response.json()
+            while url:
+                response = requests.get(url, headers=headers, params=params,
+                                        timeout=(10, 30))
+                response.raise_for_status()
+                data = response.json()
+                events.extend(data.get("value", []))
+                url = data.get("@odata.nextLink")
+                params = None  # nextLink carries the full query string
         except Exception as e:
             logger.error(f"Failed to fetch Microsoft Calendar events: {e}")
             return []
 
         meetings = []
-        for event in data.get("value", []):
+        for event in events:
             # Check for online meeting link
             searchable = " ".join(
                 filter(None, [

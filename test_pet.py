@@ -99,6 +99,8 @@ def make_pipeline(store, recorder, process_result=True):
     p.current_meeting_id = None
     p.current_title = ""
     p._chunk_texts, p._chunk_offsets = {}, {}
+    p._failed_chunks = {}
+    p._finishing = False
     p._watcher = None
     p._monitor_stop = threading.Event()
     p.monitoring = False
@@ -182,6 +184,49 @@ class TestStopAssistIdempotent(unittest.TestCase):
         self.assertIsNone(p.current_meeting_id)
 
 
+class TestMonitorTicksWhileRecording(unittest.TestCase):
+    def test_tick_runs_during_calendar_recording(self):
+        # Regression: guarding _tick on recorder.is_recording made the
+        # stop-at-meeting-end branch unreachable — calendar recordings never ended.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = MeetingStore(db_path=str(Path(tmp.name) / "t.db"))
+        self.addCleanup(store.close)
+        p = make_pipeline(store, _StubRecorder())
+        p.recorder.is_recording = True  # calendar-started recording in flight
+        ticks = []
+        p.agent.calendar = type("C", (), {"get_active_meetings": staticmethod(lambda: [])})()
+        p.agent._tick = lambda meetings: (ticks.append(1), p._monitor_stop.set())[0]
+        p._monitor_stop.clear()
+        orig_wait = p._monitor_stop.wait
+        p._monitor_stop.wait = lambda t=None: orig_wait(0.01)
+        p._monitor_loop()
+        self.assertEqual(len(ticks), 1)
+
+    def test_tick_skipped_during_assist_recording(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = MeetingStore(db_path=str(Path(tmp.name) / "t.db"))
+        self.addCleanup(store.close)
+        p = make_pipeline(store, _StubRecorder())
+        p.current_meeting_id = "manual_1"  # assist recording owns the recorder
+        ticks = []
+        p.agent.calendar = type("C", (), {"get_active_meetings": staticmethod(lambda: [])})()
+        p.agent._tick = lambda meetings: ticks.append(1)
+        p._monitor_stop.clear()
+        orig_wait = p._monitor_stop.wait
+        calls = {"n": 0}
+
+        def fast_wait(t=None):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                p._monitor_stop.set()
+            return orig_wait(0.01)
+        p._monitor_stop.wait = fast_wait
+        p._monitor_loop()
+        self.assertEqual(ticks, [])
+
+
 class TestLocalDetection(unittest.TestCase):
     """Drive one _detect_loop iteration per device state via a fake watcher."""
 
@@ -236,6 +281,127 @@ def iter_queue(q):
             items.append(q.get_nowait())
     except queue.Empty:
         return items
+
+
+class TestLifecycleGuards(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = MeetingStore(db_path=str(Path(self.tmp.name) / "t.db"))
+        self.addCleanup(self.store.close)
+        self.addCleanup(self.tmp.cleanup)
+
+    def _meeting(self, mid="manual_1"):
+        from datetime import datetime, timedelta, timezone
+        from calendar_watcher import Meeting
+        now = datetime.now(timezone.utc)
+        return Meeting(id=mid, title="Assisted Call", start=now,
+                       end=now + timedelta(hours=1), platform="manual")
+
+    def test_start_assist_blocked_while_finishing(self):
+        """Regression: starting during a pending _finish wiped the previous
+        meeting's chunks (cross-meeting transcript contamination)."""
+        p = make_pipeline(self.store, _StubRecorder())
+        p._finishing = True
+        err = p.start_assist()
+        self.assertIn("still being processed", err)
+
+        p._finishing = False
+        watcher = threading.Thread(target=lambda: threading.Event().wait(2))
+        watcher.start()
+        p._watcher = watcher
+        err = p.start_assist()
+        self.assertIn("still being processed", err)
+
+    def test_failed_chunk_never_published_as_placeholder(self):
+        """Regression: '[transcription failed …]' placeholders were published
+        to Notion as the real transcript. Now the meeting falls back to
+        're-transcribe from audio' via the retry path."""
+        rec = _StubRecorder(files=["c0.wav"])
+        p = make_pipeline(self.store, rec)
+        self.store.upsert_meeting(self._meeting(), status="recording")
+        p._chunk_texts = {0: "[00:01] hello"}
+        p._failed_chunks = {1: "c1.wav"}
+
+        class _FailingTranscriber:
+            def transcribe_file(self, path):
+                raise RuntimeError("whisper down")
+        p.agent.transcriber = _FailingTranscriber()
+
+        p._finish("manual_1")
+        row = self.store.get_meeting("manual_1")
+        self.assertEqual(row["status"], "recorded")  # retryable, NOT published
+        self.assertIn("failed transcription", row["error"])
+        self.assertNotIn("[transcription failed", row["transcript"] or "")
+        self.assertEqual(p.agent.processed, [])  # never reached publish
+
+    def test_failed_chunk_retried_successfully_in_finish(self):
+        rec = _StubRecorder(files=["c0.wav"])
+        p = make_pipeline(self.store, rec)
+        self.store.upsert_meeting(self._meeting(), status="recording")
+        p._chunk_texts = {0: "[00:01] hello"}
+        p._failed_chunks = {1: "c1.wav"}
+        p._chunk_offsets = {1: 60.0}
+
+        class _HealedTranscriber:
+            def transcribe_file(self, path):
+                return "[00:02] world"
+        p.agent.transcriber = _HealedTranscriber()
+
+        p._finish("manual_1")
+        row = self.store.get_meeting("manual_1")
+        self.assertEqual(row["status"], "published")
+        self.assertIn("[01:02] world", row["transcript"])  # restamped by offset
+
+    def test_shutdown_persists_live_recording(self):
+        """Regression: Quit mid-recording left the row at 'recording' forever
+        with audio_files=[], invisible to recovery."""
+        rec = _StubRecorder(files=["c0.wav", "c1.wav"])
+        rec.is_recording = True
+        p = make_pipeline(self.store, rec)
+        self.store.upsert_meeting(self._meeting(), status="recording")
+        p.current_meeting_id = "manual_1"
+
+        p.shutdown()
+        row = self.store.get_meeting("manual_1")
+        self.assertEqual(row["status"], "recorded")
+        self.assertEqual(row["audio_files"], ["c0.wav", "c1.wav"])
+        self.assertIn("manual_1", [r["id"] for r in self.store.get_incomplete()])
+
+
+class TestMacPartialChunk(unittest.TestCase):
+    def test_stream_failure_saves_partial_chunk(self):
+        """Regression: an exception from stream.read() mid-chunk discarded all
+        frames captured so far (device drop at call end = lost final chunk)."""
+        import numpy as np
+        from audio_recorder_mac import MacAudioRecorder
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        r = MacAudioRecorder.__new__(MacAudioRecorder)
+        r.output_dir = Path(tmp.name)
+        r.meeting_id = "m1"
+        r.chunk_duration = 10
+        r._stop_event = threading.Event()
+        r._pause_event = threading.Event()
+
+        state = {"reads": 0}
+
+        class _DyingStream:
+            @staticmethod
+            def read(blocksize):
+                state["reads"] += 1
+                if state["reads"] > 2:
+                    raise OSError("device disappeared")
+                return np.ones((blocksize, 1), dtype=np.int16) * 1000, False
+
+        path = r._record_one_chunk(_DyingStream(), 0, channels=1,
+                                   sample_rate=1024, blocksize=1024,
+                                   silence_threshold=0.0001,
+                                   max_silence_blocks=10_000)
+        self.assertIsNotNone(path)
+        self.assertTrue(Path(path).exists())  # the 2 captured blocks were saved
+        self.assertTrue(r._stop_event.is_set())
 
 
 if __name__ == "__main__":

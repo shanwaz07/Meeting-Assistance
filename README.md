@@ -344,7 +344,7 @@ All settings are in `.env`. See `config.py` for defaults.
 | `POLL_INTERVAL` | `60` | Calendar check interval (seconds) |
 | `CHUNK_DURATION` | `300` | Audio chunk size (seconds) |
 | `SILENCE_THRESHOLD` | `0.01` | RMS threshold for silence auto-stop |
-| `DB_PATH` | `./meetings.db` | Local SQLite database path |
+| `DB_PATH` | per-machine app-data dir | SQLite DB path. Defaults to `~/Library/Application Support/MeetingAssistance/meetings.db` (macOS) / `%LOCALAPPDATA%\MeetingAssistance\meetings.db` (Windows) so the WAL database never sits in a cloud-synced folder. A legacy `./meetings.db` is migrated automatically on first run. |
 | `ENABLE_DIARIZATION` | `false` | Enable speaker diarization (WhisperX) |
 | `HF_AUTH_TOKEN` | — | HuggingFace token (for pyannote diarization models) |
 | `RECORDINGS_DIR` | `./recordings` | Where WAV files are saved |

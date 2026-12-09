@@ -42,6 +42,7 @@ class NotionPusher:
         self.client = client or Client(auth=config.NOTION_TOKEN)
         self.database_id = config.NOTION_DATABASE_ID
         self._db_properties: set[str] | None = None  # None = unknown, no filtering
+        self._data_source_id: str | None = None  # 2025 API: properties live here
         if client is None:
             self._verify_connection()
 
@@ -49,7 +50,17 @@ class NotionPusher:
         """Verify we can access the Notion database and learn its schema."""
         try:
             db = self.client.databases.retrieve(self.database_id)
-            self._db_properties = set(db.get("properties", {}).keys())
+            props = db.get("properties") or {}
+            # Notion's 2025 API moved properties onto data sources; an empty
+            # dict here means "look there", not "the database has no columns"
+            # (treating it as the latter silently dropped every property).
+            sources = db.get("data_sources") or []
+            if not props and sources:
+                self._data_source_id = sources[0]["id"]
+                ds = self.client.data_sources.retrieve(self._data_source_id)
+                props = ds.get("properties") or {}
+            self._db_properties = set(props.keys()) or None
+            self._ensure_meeting_id_property()
             logger.info(f"Connected to Notion database: {db.get('title', [{}])[0].get('plain_text', 'Unknown')}")
         except Exception as e:
             logger.error(f"Cannot access Notion database: {e}")
@@ -58,6 +69,26 @@ class NotionPusher:
                 "(click '...' → 'Connect to' → your integration name)"
             )
             raise
+
+    def _ensure_meeting_id_property(self):
+        """The 'Meeting ID' column is the duplicate-prevention key: lost create
+        responses are recovered by querying it. Add it if the schema lacks it."""
+        if self._db_properties is None or "Meeting ID" in self._db_properties:
+            return
+        try:
+            if self._data_source_id:
+                self.client.data_sources.update(
+                    self._data_source_id,
+                    properties={"Meeting ID": {"rich_text": {}}})
+            else:
+                self.client.databases.update(
+                    self.database_id,
+                    properties={"Meeting ID": {"rich_text": {}}})
+            self._db_properties.add("Meeting ID")
+            logger.info("Added 'Meeting ID' property to the Notion database")
+        except Exception as e:
+            logger.warning(f"Could not add 'Meeting ID' property ({e}); "
+                           "duplicate prevention will rely on stored page ids only")
 
     def _retry(self, fn, /, **kwargs):
         """Call a Notion API function with backoff (rate limits, 5xx, hiccups)."""
@@ -218,6 +249,47 @@ class NotionPusher:
     # Phase 1: page creation (duplicate-safe)
     # ------------------------------------------------------------------
 
+    def _find_page_by_meeting_id(self, meeting_id: str) -> dict | None:
+        """Look the meeting's page up by its 'Meeting ID' property."""
+        if not meeting_id or (self._db_properties is not None
+                              and "Meeting ID" not in self._db_properties):
+            return None
+        try:
+            flt = {"property": "Meeting ID", "rich_text": {"equals": meeting_id}}
+            if self._data_source_id:  # 2025 API: query the data source
+                resp = self.client.data_sources.query(
+                    self._data_source_id, page_size=1, filter=flt)
+            else:
+                resp = self.client.databases.query(
+                    database_id=self.database_id, page_size=1, filter=flt)
+            results = [p for p in resp.get("results", []) if not p.get("archived")]
+            return results[0] if results else None
+        except Exception as e:
+            logger.warning(f"Meeting ID lookup failed ({e}); proceeding without it")
+            return None
+
+    def _create_page(self, meeting_id: str, **kwargs) -> dict:
+        """pages.create with a timeout-safe retry: a create can succeed on
+        Notion's side while the response is lost, so between attempts we look
+        the page up by Meeting ID instead of blindly creating again."""
+        delay = 1.0
+        for attempt in range(3):
+            try:
+                return self.client.pages.create(
+                    parent={"database_id": self.database_id}, **kwargs)
+            except Exception as e:
+                if "validation" in str(getattr(e, "code", "")).lower():
+                    raise
+                found = self._find_page_by_meeting_id(meeting_id)
+                if found:
+                    logger.info("Create failed but the page exists (lost response); reusing it")
+                    return found
+                if attempt == 2:
+                    raise
+                logger.warning(f"Notion create failed (attempt {attempt + 1}/3): {e}; retrying in {delay}s")
+                time.sleep(delay)
+                delay *= 2
+
     def ensure_page(
         self,
         summary: MeetingSummary,
@@ -242,7 +314,20 @@ class NotionPusher:
                     return page_id, page.get("url", "")
                 logger.warning(f"Notion page {page_id} is archived; creating a new one")
             except Exception as e:
-                logger.warning(f"Stored Notion page {page_id} not retrievable ({e}); creating a new one")
+                # A transient retrieve failure must NOT fall through to create
+                # (that duplicated pages). Only an API "page doesn't exist"
+                # answer may; anything else is re-raised for a later retry.
+                if getattr(e, "code", "") != "object_not_found":
+                    raise
+                logger.warning(f"Stored Notion page {page_id} no longer exists; creating a new one")
+
+        # Idempotency net: a previous run's create may have succeeded right
+        # before a crash/timeout, before the page id reached SQLite. Find it
+        # by the Meeting ID property instead of creating a duplicate.
+        found = self._find_page_by_meeting_id(meeting_id)
+        if found:
+            logger.info(f"Found existing Notion page for {meeting_id}; reusing")
+            return found["id"], found.get("url", "")
 
         if meeting_date is None:
             meeting_date = datetime.now(timezone.utc)
@@ -273,18 +358,13 @@ class NotionPusher:
         )
 
         try:
-            page = self._retry(
-                self.client.pages.create,
-                parent={"database_id": self.database_id},
-                properties=properties,
-                children=blocks[:BATCH_LIMIT],
-            )
+            page = self._create_page(meeting_id, properties=properties,
+                                     children=blocks[:BATCH_LIMIT])
         except Exception as e:
             # Database might not have all expected columns — retry title-only
             logger.warning(f"Full-property page create failed ({e}); retrying with minimal properties")
-            page = self._retry(
-                self.client.pages.create,
-                parent={"database_id": self.database_id},
+            page = self._create_page(
+                meeting_id,
                 properties={"title": {"title": self._build_rich_text(summary.title or "Untitled Meeting")}},
                 children=blocks[:BATCH_LIMIT],
             )
@@ -356,20 +436,33 @@ class NotionPusher:
             )
             toggle_id = resp["results"][0]["id"]
 
-        paragraphs = [{
-            "object": "block",
-            "type": "paragraph",
-            "paragraph": {"rich_text": [{
-                "type": "text",
-                "text": {"content": chunk},
-                "annotations": {"code": True},
-            }]},
-        } for chunk in chunks[already:]]
+        def paragraph(chunk):
+            return {
+                "object": "block",
+                "type": "paragraph",
+                "paragraph": {"rich_text": [{
+                    "type": "text",
+                    "text": {"content": chunk},
+                    "annotations": {"code": True},
+                }]},
+            }
 
-        for i in range(0, len(paragraphs), BATCH_LIMIT):
-            self._retry(self.client.blocks.children.append,
-                        block_id=toggle_id,
-                        children=paragraphs[i:i + BATCH_LIMIT])
+        # Append with recount-on-failure instead of a blind retry: an append
+        # can succeed while its response is lost, and re-sending the same
+        # batch would duplicate transcript chunks on the page.
+        sent, failures = already, 0
+        while sent < len(chunks):
+            batch = [paragraph(c) for c in chunks[sent:sent + BATCH_LIMIT]]
+            try:
+                self.client.blocks.children.append(block_id=toggle_id, children=batch)
+                sent += len(batch)
+            except Exception as e:
+                failures += 1
+                if failures >= 5:
+                    raise
+                logger.warning(f"Transcript append failed ({e}); recounting and resuming")
+                time.sleep(2.0 * failures)
+                sent = max(sent, self._count_children(toggle_id))
             time.sleep(0.35)  # stay under Notion's ~3 req/s rate limit
 
         logger.info(f"Transcript uploaded: {len(chunks)} chunks ({len(transcript)} chars)")
@@ -389,7 +482,8 @@ class NotionPusher:
                 logger.error("Verification failed: page is archived")
                 return False
 
-            expected = len(_chunk_transcript(transcript))
+            chunks = _chunk_transcript(transcript)
+            expected = len(chunks)
             if expected:
                 toggle_id = self._find_transcript_toggle(page_id)
                 if not toggle_id:
@@ -398,6 +492,15 @@ class NotionPusher:
                 actual = self._count_children(toggle_id)
                 if actual < expected:
                     logger.error(f"Verification failed: transcript incomplete ({actual}/{expected} chunks)")
+                    return False
+                # Count alone can pass on wrong content — spot-check that the
+                # first uploaded chunk actually matches this transcript.
+                first = self._retry(self.client.blocks.children.list,
+                                    block_id=toggle_id, page_size=1)
+                texts = (first.get("results") or [{}])[0].get("paragraph", {}).get("rich_text", [])
+                uploaded = texts[0].get("text", {}).get("content", "") if texts else ""
+                if uploaded != chunks[0]:
+                    logger.error("Verification failed: first transcript chunk does not match")
                     return False
             logger.info(f"Notion verification passed ({expected} transcript chunks present)")
             return True

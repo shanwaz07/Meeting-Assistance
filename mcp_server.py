@@ -171,7 +171,7 @@ def find_decisions(query: str, limit: int = 10) -> str:
         query: Keywords to search for within recorded decisions.
         limit: Maximum number of meetings to return (default 10).
     """
-    results = store.search_meetings(f'key_decisions : ({query})', limit=limit)
+    results = store.search_meetings(query, limit=limit, column="key_decisions")
     if not results:
         return f"No decisions found matching '{query}'."
     out = []

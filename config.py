@@ -3,10 +3,34 @@ Configuration loader — reads from .env and provides defaults.
 """
 
 import os
+import sys
 from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+PROJECT_DIR = Path(__file__).absolute().parent
+
+load_dotenv(PROJECT_DIR / ".env")
+
+
+def _data_dir() -> Path:
+    """Per-machine app data dir. The SQLite DB must NOT live in the (cloud-
+    synced) project folder: Drive syncing a WAL db/-wal/-shm triple mid-write
+    between two machines corrupts the whole meeting history."""
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "MeetingAssistance"
+    if os.name == "nt":
+        return Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "MeetingAssistance"
+    return Path.home() / ".local" / "share" / "MeetingAssistance"
+
+
+def _db_path() -> Path:
+    env = os.getenv("DB_PATH", "")
+    if env:
+        p = Path(env)
+        # Anchor a relative override to the project dir, not the process cwd
+        # (an MCP host may launch with cwd=/ and would silently get an empty DB).
+        return p if p.is_absolute() else PROJECT_DIR / p
+    return _data_dir() / "meetings.db"
 
 
 class Config:
@@ -44,10 +68,10 @@ class Config:
     MAC_AUDIO_DEVICE: str = os.getenv("MAC_AUDIO_DEVICE", "")  # substring of input device name
     ASSIST_CHUNK_DURATION: int = int(os.getenv("ASSIST_CHUNK_DURATION", "60"))  # short chunks → near-live transcript
 
-    # Paths
-    RECORDINGS_DIR: Path = Path(os.getenv("RECORDINGS_DIR", "./recordings"))
-    TRANSCRIPTS_DIR: Path = Path(os.getenv("TRANSCRIPTS_DIR", "./transcripts"))
-    DB_PATH: Path = Path(os.getenv("DB_PATH", "./meetings.db"))
+    # Paths (relative values are anchored to the project dir, not the cwd)
+    RECORDINGS_DIR: Path = PROJECT_DIR / os.getenv("RECORDINGS_DIR", "./recordings")
+    TRANSCRIPTS_DIR: Path = PROJECT_DIR / os.getenv("TRANSCRIPTS_DIR", "./transcripts")
+    DB_PATH: Path = _db_path()
 
     # Speaker diarization (optional)
     ENABLE_DIARIZATION: bool = os.getenv("ENABLE_DIARIZATION", "false").lower() == "true"

@@ -18,7 +18,7 @@ python main.py --retry-failed      # Resume incomplete/failed meetings from last
 python main.py --mcp-server        # Launch MCP server (stdio)
 python main.py --backfill-db       # Import Notion pages into local SQLite
 python main.py --install-service   # Windows auto-start (Task Scheduler / Startup VBS)
-python -m unittest test_agent -v   # Run tests (14; external services mocked, run anywhere)
+python -m unittest test_agent test_pet -v   # Run tests (external services mocked, run anywhere; needs Python 3.10+)
 ```
 
 Logs go to stdout (when a console exists) and `meeting_agent.log`.
@@ -60,6 +60,10 @@ calendar_watcher → audio_recorder → transcriber (Whisper) → orca_summarize
 - Notion rich text blocks: 2000-char limit (transcript chunked); max 100 children per API call — long transcripts are appended to the toggle in multiple batched calls, never truncated
 - `main.process_stored_meeting` records `notion_page_id` via `store.set_notion_page` immediately after page creation and BEFORE the transcript upload: a crash mid-publish must reuse that page on retry, never create a duplicate
 - GPT fallback truncates transcripts at 120,000 characters
+- Orca agent runs from the empty sandbox `~/.meetingassist/summarize/` with a transcript COPY: meeting speech is untrusted input; never launch the summarizing agent from the project dir (prompt injection could reach `.env`/token caches)
+- `get_incomplete()` excludes live `recording` rows (retry must never settle an in-flight recording); crashed recordings are settled by `recover_stale_recordings()` at startup
+- Notion writes are idempotent under lost responses: `_create_page` re-finds the page by its `Meeting ID` property between attempts, transcript appends recount-and-resume instead of blind retry, and `verify()` spot-checks the first chunk's content (not just the count)
+- `process_stored_meeting` holds a per-meeting `threading.Lock`: concurrent callers (pet retry menu + `_finish` + monitor) skip instead of double-publishing
 - Microsoft Graph auth: MSAL device flow, cached tokens; Google: OAuth2 `credentials.json`/`token.json`, refresh failures fall back to interactive re-auth (never crash silently — startup used to die unlogged here)
 - Logging must not assume a console exists (`--install-service` runs hidden; stdout handler is optional)
 - `AudioRecorder.is_recording` is a thread-safe property guarded by `threading.Lock`
@@ -92,7 +96,7 @@ calendar_watcher → audio_recorder → transcriber (Whisper) → orca_summarize
 | `SILENCE_THRESHOLD` | No | `0.01` | RMS threshold for silence detection |
 | `RECORDINGS_DIR` | No | `./recordings` | Where WAV files are saved |
 | `TRANSCRIPTS_DIR` | No | `./transcripts` | Transcript files (read by Orca agent) |
-| `DB_PATH` | No | `./meetings.db` | SQLite database |
+| `DB_PATH` | No | per-machine app-data dir | SQLite DB. Default: `~/Library/Application Support/MeetingAssistance/meetings.db` (mac) / `%LOCALAPPDATA%\MeetingAssistance` (win) — NEVER inside the Drive-synced project (WAL + cloud sync corrupts). Relative values anchor to the project dir; a legacy `./meetings.db` migrates automatically |
 | `AUDIO_RETENTION_DAYS` | No | `7` | Delete WAVs older than N days (0 = keep) |
 | `GPT_MODEL` | No | `gpt-4o` | Fallback summarization model |
 | `WHISPER_MODEL` | No | `whisper-1` | Transcription model |

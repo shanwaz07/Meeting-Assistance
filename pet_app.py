@@ -103,6 +103,8 @@ class PetPipeline:
         self.current_title = ""
         self._chunk_texts: dict[int, str] = {}
         self._chunk_offsets: dict[int, float] = {}
+        self._failed_chunks: dict[int, str] = {}  # chunk index -> wav path
+        self._finishing = False
         self._watcher: threading.Thread | None = None
         self._monitor_stop = threading.Event()
         self._monitor: threading.Thread | None = None
@@ -156,10 +158,23 @@ class PetPipeline:
                     text = self.agent.transcriber.transcribe_file(path)
                     self._chunk_texts[done] = restamp(text, offset)
                 except Exception as e:
-                    self._chunk_texts[done] = f"[transcription failed for chunk {done}: {e}]"
+                    # Never store placeholder text: it would be published as
+                    # the real transcript. _finish retries failed chunks and
+                    # falls back to re-transcription from the saved audio.
+                    logger.error(f"Live transcription of chunk {done} failed: {e}")
+                    self._failed_chunks[done] = str(path)
                 self._chunk_offsets[done] = offset
                 offset += wav_duration(path)
                 done += 1
+                # Persist audio paths as they land so a crash or forced quit
+                # leaves a recoverable row (recover_stale_recordings picks it up).
+                try:
+                    self.agent.store._conn.execute(
+                        "UPDATE meetings SET audio_files = ? WHERE id = ?",
+                        (json.dumps([str(f) for f in files[:done]]), meeting_id))
+                    self.agent.store._conn.commit()
+                except Exception:
+                    logger.exception("Failed to persist chunk list")
                 self._emit("transcript")
                 if self.recorder.is_recording:
                     state = "paused" if getattr(self.recorder, "is_paused", False) else "recording"
@@ -176,13 +191,17 @@ class PetPipeline:
             return "Agent is still starting up"
         if self.recorder.is_recording:
             return "Already recording"
+        if self._finishing or (self._watcher and self._watcher.is_alive()):
+            # The previous meeting's chunks/watcher are still in flight;
+            # starting now would wipe them and contaminate transcripts.
+            return "Previous recording is still being processed — try again shortly"
         from calendar_watcher import Meeting
 
         now = datetime.now(timezone.utc)
-        mid = f"manual_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        mid = f"manual_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
         self.current_meeting_id = mid
         self.current_title = f"{title_prefix} {datetime.now().strftime('%Y-%m-%d %H:%M')}"
-        self._chunk_texts, self._chunk_offsets = {}, {}
+        self._chunk_texts, self._chunk_offsets, self._failed_chunks = {}, {}, {}
 
         meeting = Meeting(id=mid, title=self.current_title, start=now,
                           end=now + timedelta(hours=3), platform="manual")
@@ -201,21 +220,50 @@ class PetPipeline:
         mid, self.current_meeting_id = self.current_meeting_id, None
         if not mid:
             return
+        self._finishing = True
         threading.Thread(target=self._finish, args=(mid,), daemon=True).start()
 
     def _finish(self, mid):
+        try:
+            self._finish_inner(mid)
+        finally:
+            self._finishing = False
+
+    def _finish_inner(self, mid):
         self._emit("state", state="processing", detail="finishing recording…")
         files = self.recorder.stop()
         if self._watcher:
             self._watcher.join(timeout=600)
 
-        transcript = self.live_transcript.strip()
-        row_update_files = [str(f) for f in files]
         store = self.agent.store
+        row_update_files = [str(f) for f in files]
         store._conn.execute("UPDATE meetings SET audio_files = ? WHERE id = ?",
                             (json.dumps(row_update_files), mid))
         store._conn.commit()
 
+        # Retry chunks whose live transcription failed, once.
+        for idx, path in list(self._failed_chunks.items()):
+            try:
+                text = self.agent.transcriber.transcribe_file(path)
+                self._chunk_texts[idx] = restamp(text, self._chunk_offsets.get(idx, 0.0))
+                del self._failed_chunks[idx]
+            except Exception as e:
+                logger.error(f"Chunk {idx} retry failed: {e}")
+
+        watcher_hung = self._watcher and self._watcher.is_alive()
+        if self._failed_chunks or watcher_hung:
+            # Never publish a partial transcript as complete. The audio is
+            # persisted; set 'recorded' so retry re-transcribes from the WAVs.
+            reason = ("live transcription timed out" if watcher_hung
+                      else f"{len(self._failed_chunks)} chunk(s) failed transcription")
+            store._conn.execute(
+                "UPDATE meetings SET status='recorded', error=? WHERE id=?",
+                (f"{reason}; audio saved — use Retry Failed Publishing", mid))
+            store._conn.commit()
+            self._emit("state", state="error", detail=f"{reason} — audio saved, use Retry")
+            return
+
+        transcript = self.live_transcript.strip()
         if not transcript:
             store.set_status(mid, "failed", "no audio captured")
             self._emit("state", state="error", detail="no audio captured")
@@ -292,7 +340,10 @@ class PetPipeline:
     def _monitor_loop(self):
         while not self._monitor_stop.is_set():
             try:
-                if not self.agent_paused and not self.recorder.is_recording:
+                # Guard on assist-mode ownership, not is_recording: _tick must keep
+                # running during calendar recordings or it can never stop them at
+                # meeting end (its branch ordering is regression-tested).
+                if not self.agent_paused and self.current_meeting_id is None:
                     self.agent._tick(self.agent.calendar.get_active_meetings())
             except Exception as e:
                 logger.error(f"Monitor loop error: {e}")
@@ -389,8 +440,21 @@ class PetPipeline:
 
     def shutdown(self):
         self._monitor_stop.set()
+        self._detect_stop.set()
         if self.recorder and self.recorder.is_recording:
-            self.recorder.stop()
+            files = self.recorder.stop()
+            mid = self.current_meeting_id
+            if mid:
+                # Persist what was captured so the meeting is retryable after
+                # quit instead of stranded forever at status 'recording'.
+                try:
+                    self.agent.store._conn.execute(
+                        "UPDATE meetings SET status='recorded', audio_files=?, "
+                        "error='pet quit mid-recording; retry to process' WHERE id=?",
+                        (json.dumps([str(f) for f in files]), mid))
+                    self.agent.store._conn.commit()
+                except Exception:
+                    logger.exception("Failed to persist recording on shutdown")
 
 
 # ---------------------------------------------------------------------------
