@@ -86,21 +86,27 @@ class _PetView(NSView):
         self._down_origin = (f.origin.x, f.origin.y)
 
     def mouseUp_(self, event):
+        # Record the click only; calling into Tk from an ObjC frame nested in
+        # Tcl's event loop corrupted the Python thread state (fatal abort in
+        # PyEval_RestoreThread). The Tk timer polls take_click() instead.
         f = self.window().frame()
-        if self._down_origin and self.on_click:
+        if self._down_origin and self.on_click is not None:
             dx = abs(f.origin.x - self._down_origin[0])
             dy = abs(f.origin.y - self._down_origin[1])
             if dx < 3 and dy < 3:
                 loc = event.locationInWindow()
                 sp = self.window().convertPointToScreen_(loc)
-                self.on_click(sp.x, sp.y)
+                self.on_click.append((sp.x, sp.y))
         self._down_origin = None
 
 
 class PetOverlay:
     """The clear floating panel; one instance per pet process."""
 
-    def __init__(self, frame_paths, base_width, click_callback, scale=1.0):
+    def __init__(self, frame_paths, base_width, click_callback=None, scale=1.0):
+        # click_callback is unused (kept for signature compatibility); clicks
+        # are queued and fetched from the Tk loop via take_click().
+        self._clicks = []
         self.images = [NSImage.alloc().initWithContentsOfFile_(str(p))
                        for p in frame_paths]
         self.images = [i for i in self.images if i is not None]
@@ -131,9 +137,15 @@ class PetOverlay:
         self.panel.setReleasedWhenClosed_(False)
 
         self.view = _PetView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
-        self.view.on_click = click_callback
+        self.view.on_click = self._clicks
         self.panel.setContentView_(self.view)
         self.panel.orderFrontRegardless()
+
+    def take_click(self):
+        """Pop the oldest pending click (cocoa screen coords) or None."""
+        if self._clicks:
+            return self._clicks.pop(0)
+        return None
 
     def _dims(self):
         w = self.base_width * self.scale

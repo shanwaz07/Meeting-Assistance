@@ -32,3 +32,5 @@ _task_schedule.xml
 .pet.lock
 ms_token_cache.json
 .pet_prefs.json
+meeting_pet.log
+.pet_crash.log

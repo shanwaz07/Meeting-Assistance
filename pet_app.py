@@ -418,13 +418,17 @@ class PetApp:
         self._prefs = _load_prefs()
         frames_dir = PROJECT_DIR / "assets/pet_frames"
         paths = sorted(frames_dir.glob("frame_*.png")) if frames_dir.exists() else []
+        self._detect_restored = False
         if paths:
             try:
                 from pet_overlay import PetOverlay
-                self.overlay = PetOverlay(paths, 150, self._overlay_click,
+                self.overlay = PetOverlay(paths, 150,
                                           scale=self._prefs.get("scale", 1.0))
             except Exception as e:
                 logger.warning(f"AppKit overlay unavailable, using Tk canvas: {e}")
+            else:
+                logger.info(f"AppKit overlay active: {len(paths)} frames, "
+                            f"scale {self._prefs.get('scale', 1.0)}")
             if self.overlay:
                 n = len(paths)
             else:
@@ -602,10 +606,15 @@ class PetApp:
         err = self.pipeline.set_local_detection(on)
         if err:
             self._msg("Call detection", err)
-        elif on:
+            return
+        # Persist so a pet restart (or crash) never silently disarms it.
+        self._prefs["call_detection"] = on
+        _save_prefs(self._prefs)
+        if on:
             self._msg("Call detection",
                       "Watching for Teams calls. Recording starts when a call "
-                      "becomes active and stops ~15s after it ends.")
+                      "becomes active and stops ~15s after it ends.\n"
+                      "This stays on across pet restarts.")
 
     def cmd_monitor(self, on):
         err = self.pipeline.set_monitoring(on)
@@ -853,6 +862,13 @@ class PetApp:
 
     def _pump(self):
         try:
+            self._pump_once()
+        except Exception:
+            logger.exception("pet pump error")
+        self.root.after(120, self._pump)
+
+    def _pump_once(self):
+        try:
             while True:
                 kind, data = self.events.get_nowait()
                 if kind == "state":
@@ -872,8 +888,9 @@ class PetApp:
         if self.state == "completed" and time.time() - self._completed_at > 4:
             self._set_state("idle", "ready")
         self.tick += 1
+        if self.overlay:
+            self._poll_overlay()
         self._draw()
-        self.root.after(120, self._pump)
 
     def _draw(self):
         if self.overlay:
@@ -894,10 +911,22 @@ class PetApp:
                             rgb, st == "paused",
                             st == "recording" and (self.tick % 10) < 6)
 
-    def _overlay_click(self, sx, sy):
-        x, y = self.overlay.tk_pointer_coords(sx, sy)
-        self.root.after(1, lambda: (self.menu.tk_popup(x, y),
-                                    self.menu.grab_release()))
+    def _poll_overlay(self):
+        """Runs inside the Tk timer: safe frame for Tk calls."""
+        pt = self.overlay.take_click()
+        if pt:
+            x, y = self.overlay.tk_pointer_coords(*pt)
+            try:
+                self.menu.tk_popup(x, y)
+            finally:
+                self.menu.grab_release()
+        # Re-arm call detection once the agent is up (persisted preference).
+        if (not self._detect_restored and self.pipeline.ready
+                and self._prefs.get("call_detection")):
+            self._detect_restored = True
+            err = self.pipeline.set_local_detection(True)
+            if err:
+                logger.warning(f"Could not restore call detection: {err}")
 
     def cmd_size(self, scale):
         if not self.overlay:
@@ -1041,6 +1070,13 @@ def install_login() -> str:
   </array>
   <key>WorkingDirectory</key><string>{PROJECT_DIR}</string>
   <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/Applications/Orca.app/Contents/Resources/bin</string>
+  </dict>
+  <key>StandardOutPath</key><string>{PROJECT_DIR / 'meeting_pet.log'}</string>
+  <key>StandardErrorPath</key><string>{PROJECT_DIR / 'meeting_pet.log'}</string>
 </dict></plist>
 """)
     subprocess.run(["launchctl", "unload", str(PLIST_PATH)], capture_output=True)
@@ -1101,6 +1137,14 @@ def acquire_lock() -> bool:
 def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    # Native-level fatals (e.g. GIL aborts) leave no Python traceback;
+    # faulthandler writes the stacks of every thread to a crash file.
+    import faulthandler
+    try:
+        crash_log = open(PROJECT_DIR / ".pet_crash.log", "a")
+        faulthandler.enable(file=crash_log)
+    except Exception:
+        pass
     if "--install-login" in sys.argv:
         print(install_login())
         return
