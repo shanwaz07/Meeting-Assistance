@@ -229,7 +229,19 @@ python main.py --mcp-server       # Launch MCP server (stdio mode)
 python main.py --backfill-db      # Import Notion pages into local SQLite
 python main.py --status           # Recent meetings + pipeline states + failures
 python main.py --retry-failed     # Resume incomplete/failed meetings
+python main.py --attach-chorus MEETING_ID FILE  # Add an exported Chorus transcript
 ```
+
+### Multi-Source Summaries
+
+When `FIREFLIES_API_KEY` is set, the recording is uploaded to Fireflies **before**
+summarization and its transcript is polled back (up to `FIREFLIES_TRANSCRIPT_WAIT`
+seconds, default 15 min) as a second source. A Chorus transcript can be added as a
+third source for client meetings: export it from Chorus and either drop it at
+`transcripts/<meeting_id>.chorus.txt` before processing or attach it with
+`--attach-chorus` (then run `--retry-failed`). The summarizer cross-references all
+sources into ONE summary; facts the sources disagree on are listed under
+"Transcript Conflicts" instead of silently picking a version.
 
 ## Desktop Pet (macOS)
 
@@ -243,28 +255,61 @@ python pet_app.py --install-login   # start at login (LaunchAgent)
 python pet_app.py --uninstall-login # remove login item
 ```
 
-- **Click the pet** → menu: Meeting Assistance (assist current call — asks for
-  consent first — start/stop/pause recording, status), Meeting Intelligence
-  (live transcript, latest summary, action items, decisions, history search),
-  Notion (open latest page, retry failed publishing, sync status), Agent
-  Controls (calendar monitoring on/off, pause agent, status, open project folder).
-- **Drag** to move; always-on-top toggle; hide for 5 minutes.
-- **States**: idle (breathing/blinking), listening/recording (headphones glow,
-  red pulse), transcribing (typing dots), processing (spinner), done (green
-  check), error (red X), paused (dimmed) — pipeline status visible at a glance.
+- **Small pet, prominent UI**: the mascot defaults to 40% of its former size
+  (Pet Size menu rescales, 75–300% of that default); all interaction happens
+  through HUD-style capsule pills — dark translucent, white bold text, faint
+  light border — readable over any wallpaper, light or dark.
+- **Hover the pet** → stacked quick-action pills: Join Call / Stop Recording
+  (contextual, accent blue), Recent Meetings, Live Transcript, Meeting
+  History, Settings. They hide when the pointer leaves.
+- **Call confirmation**: when a Teams call (local detection) or an active
+  calendar meeting is detected, a speech-bubble notification appears —
+  "Call detected — join?" with the meeting title and an ✕ chip — above
+  stacked **Join call** / **Not now** pills. Recording starts **only** after
+  Join; ✕/Not now dismisses, and the same call never re-prompts (the next
+  call does). The bubble withdraws itself if the call ends unanswered.
+  Accepted calendar meetings record under the meeting's own identity with
+  the live-transcript pipeline, and stop at meeting end or on silence.
+- **Toasts**: recording start, publish success, and errors each flash a
+  transient capsule notification above the pet for ~4s.
+- **Click the pet** (or hover → Settings) → full menu: start/stop/pause
+  recording, Meetings (live transcript, recent, summary, action items,
+  decisions, history search, open in Notion), toggles for Call Detection /
+  Calendar Monitoring / Pause Agent / Always on Top / Start at Login, retry
+  failed publishing, status, pet size, quit.
+- **Drag** to move; hide for 5 minutes.
+- **States**: idle (clean — no label, just the animated mascot), listening
+  (small cyan dot), call detected (amber dot + label), recording (pulsing red
+  dot + label), transcribing/processing/done/error/paused (labels on a dark
+  translucent pill, readable on any wallpaper).
 - **Live transcript**: assisted calls record in short chunks (default 60s);
   each chunk is Whisper-transcribed the moment it's saved, so the transcript
   window fills during the call. Stopping reuses those chunk transcripts — no
   re-transcription — then summarizes (Orca Claude) and publishes to Notion.
 - **Audio on macOS** (`audio_recorder_mac.py`): records from the best input —
-  Teams' own "Microsoft Teams Audio" loopback device (both call sides),
-  BlackHole/aggregate if installed, else the microphone (headphone calls then
-  capture only your side — install BlackHole for full Zoom audio). Set
+  the "Meeting Capture" aggregate when audio is routed into BlackHole
+  (ch0 = your mic, ch1 = system/remote audio — full both-sides capture), then
+  Teams' own "Microsoft Teams Audio" loopback, then BlackHole/aggregate, else
+  the microphone (headphone calls then capture only your side). Set
   `MAC_AUDIO_DEVICE` to force a device. macOS asks for mic permission once.
+- **Headphone-call capture setup** (one-time): install BlackHole
+  (`brew install blackhole-2ch`), then `swift setup_audio_capture.swift "JBL"`
+  (your headphones' name) with the headphones connected. This creates
+  "Meeting Capture" (aggregate input) and "Meeting Output" (multi-output:
+  headphones + BlackHole). During a headphone call, pick **Meeting Output** as
+  the speaker in Teams (or as the Mac's output) — you hear the call normally
+  and BlackHole carries the remote side to the recorder. Note: macOS volume
+  keys don't adjust multi-output devices; use the app's or headphones' volume.
+  Re-run the script any time (it replaces, never duplicates). Whisper language
+  is pinned with `WHISPER_LANGUAGE` (default `en`; empty = auto-detect) —
+  auto-detect hallucinates random languages on faint or noisy audio.
 - One pet at a time (lockfile); works after restart (pipeline state in SQLite,
   `--retry-failed` semantics built into the Notion menu).
-- Limitation: the pet floats above normal windows but not over fullscreen-Space
-  apps (macOS window-level restriction for Tk windows).
+- Limitations: the Tk-canvas fallback (no pyobjc) keeps the click menu instead
+  of hover and floats only above normal windows; the hover menu has no
+  keyboard navigation (it is a non-activating panel so it never steals focus);
+  decline/approve choices are per-session — restarting the pet mid-call asks
+  once more.
 
 ## Testing
 

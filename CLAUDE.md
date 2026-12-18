@@ -13,12 +13,14 @@ pip install -r requirements.txt     # Install dependencies (pyaudiowpatch is Win
 python main.py                      # Run the agent (main loop)
 python main.py --test-audio         # Test audio recording (10 seconds; Windows only)
 python main.py --test-notion        # Test Notion connection (creates a real [TEST] page)
+python main.py --test-fireflies     # Verify Fireflies API key + plan allows uploads (nothing uploaded)
 python main.py --status             # Recent meetings + pipeline states + errors
 python main.py --retry-failed      # Resume incomplete/failed meetings from last good stage
+python main.py --attach-chorus MEETING_ID FILE  # Attach an exported Chorus transcript + queue re-summarization
 python main.py --mcp-server        # Launch MCP server (stdio)
 python main.py --backfill-db       # Import Notion pages into local SQLite
 python main.py --install-service   # Windows auto-start (Task Scheduler / Startup VBS)
-python -m unittest test_agent test_pet -v   # Run tests (external services mocked, run anywhere; needs Python 3.10+)
+python -m unittest test_agent test_pet test_fireflies -v   # Run tests (external services mocked, run anywhere; needs Python 3.10+)
 ```
 
 Logs go to stdout (when a console exists) and `meeting_agent.log`.
@@ -26,7 +28,7 @@ Logs go to stdout (when a console exists) and `meeting_agent.log`.
 ## Architecture
 
 ```
-calendar_watcher → audio_recorder → transcriber (Whisper) → orca_summarizer (Claude) → meeting_store (SQLite) + notion_pusher
+calendar_watcher → audio_recorder → transcriber (Whisper) → orca_summarizer (Claude) → meeting_store (SQLite) + notion_pusher + fireflies_pusher (audio upload, optional)
                                                                                               ↑
                                                                                     mcp_server (reads DB only)
 ```
@@ -38,12 +40,15 @@ calendar_watcher → audio_recorder → transcriber (Whisper) → orca_summarize
 4. `orca_summarizer.py` — Default summarizer. Shells out to the Orca CLI: `orca agent launch --agent claude --prompt … --json` (prompt points at the transcript file), polls `orca agent read orca_session_id:<id> --json` until `state == "done"`, then parses + schema-validates the JSON reply (`validate_summary_dict`). Requires the Orca app running; `main.initialize()` falls back to GPT if unavailable.
 5. `meeting_store.py` — SQLite + FTS5. Pipeline states persisted per stage: `recorded → transcribing → transcribed → summarizing → summarized → publishing → published | failed` (+ `error` text). FTS index is maintained by triggers (never write `meetings_fts` manually). All writes use UPSERT, not `INSERT OR REPLACE` (stable rowids for FTS).
 6. `notion_pusher.py` — Two-phase, retry-safe publishing: `ensure_page()` (creates or reuses the page by stored `notion_page_id`; meeting info + summary + decisions + action items + risks + unresolved questions sections; unknown owner/deadline/attendees marked "Not specified"), `publish_transcript()` (FULL transcript under a toggle, batched ≤100 blocks per append, resumes a partial upload without duplicating), `verify()` (API-checks page + all transcript chunks; only then is the meeting marked `published`). All calls retry with backoff. Falls back to minimal properties on schema mismatch.
-7. `mcp_server.py` — FastMCP stdio server, 11 tools, reads only the local DB (no LLM calls). Import shim supports both `mcp` 1.x (`fastmcp`) and 2.x (`mcpserver`).
-8. `config.py` — Singleton `Config` from `.env` via `python-dotenv`.
+7. `fireflies_pusher.py` — Optional (enabled when `FIREFLIES_API_KEY` is set). Uploads the finished recording to the user's Fireflies.ai account: WAV chunks merged (stdlib `wave`), compressed to AAC `.m4a` via macOS `afconvert` (raw WAV fallback elsewhere), then `createUploadUrl` (GraphQL) → multipart POST to the pre-signed URL (returned fields first, file LAST as field `file`) → `confirmUpload`. The upload runs BEFORE summarization (`MeetingAgent._collect_aux_transcripts`): Fireflies re-transcribes the audio and `fetch_transcript`/`wait_for_transcript` poll that transcript back (up to `FIREFLIES_TRANSCRIPT_WAIT` seconds) as a second summarization source; not-ready-in-time is NOT a failure (summarizes without it, upload failure IS a failure and stays retryable). Retries skip the upload once `fireflies_meeting_id` is stored; a safety-net `_push_fireflies` call remains in the publish stage. Needs a paid Fireflies plan (Pro+): `paid_required`/`feature_disabled` are fatal (not retried). The API cannot import our transcript text. Audio cap 400 MB; audio already deleted by retention skips the upload without failing. 50 upload URLs/day/user.
+
+**Multi-source summaries**: the summarizer cross-references the local Whisper transcript with the Fireflies transcript and an optional Chorus transcript (`extra_transcripts` kwarg on both summarizers). Chorus has no API access on a Listener seat, so Chorus transcripts arrive manually: drop a file at `TRANSCRIPTS_DIR/<safe_id>.chorus.txt` before processing, or run `--attach-chorus MEETING_ID FILE` (refuses `published` meetings — Notion page bodies are never rewritten on reuse). Disagreements between sources land in `MeetingSummary.transcript_conflicts` (optional schema key; flagged, never silently resolved) and a "Transcript Conflicts" section on the Notion page. Aux transcripts are untrusted meeting speech: the Orca agent reads them only as sandbox copies, like the primary.
+8. `mcp_server.py` — FastMCP stdio server, 11 tools, reads only the local DB (no LLM calls). Import shim supports both `mcp` 1.x (`fastmcp`) and 2.x (`mcpserver`).
+9. `config.py` — Singleton `Config` from `.env` via `python-dotenv`.
 
 **Retry/recovery**: `MeetingAgent.process_stored_meeting(meeting_id)` is idempotent — each stage is skipped if its output is already stored, so `--retry-failed` resumes without re-transcribing or duplicating Notion pages. Transcripts are also written to `TRANSCRIPTS_DIR` files (the Orca agent reads them from there; argv is size-limited on Windows).
 
-**macOS desktop pet** (`pet_app.py`, tkinter/stdlib): floating always-on-top companion that runs the whole pipeline in-process (no sockets). Menu: assist/record/pause, live transcript window (short `ASSIST_CHUNK_DURATION` chunks transcribed as they land, timestamps re-stamped), summaries, action items, history search, Notion retry, calendar-monitor toggle. `audio_recorder_mac.py` (`MacAudioRecorder`, subclass of `AudioRecorder`) captures via sounddevice — prefers the "Microsoft Teams Audio" / BlackHole loopback device, falls back to the mic. `main.create_recorder()` is the platform factory. `pet_app.py --install-app` makes ~/Applications/MeetingPet.app; `--install-login` adds a LaunchAgent. Tests: `test_pet.py`. Pet shows on normal Spaces; it does not float over fullscreen apps.
+**macOS desktop pet** (`pet_app.py`, tkinter/stdlib): floating always-on-top companion that runs the whole pipeline in-process (no sockets). Hover shows stacked quick-action pills (Join/Stop, Recent, Live Transcript, History, Settings); detection shows a join bubble with Join/Not-now pills; state changes flash toasts — all HUD-style dark capsules (`pet_overlay.py`, readable on any wallpaper). Click opens the full Tk menu (record controls, meeting views, toggles). Mascot default scale 0.24 (`DEFAULT_SCALE`, 40% of former size); overlay panel keeps a 120px min width so the status pill stays readable. Detection (Teams audio device or calendar) never starts recording: it sets `PetPipeline.pending_call` and shows a join bubble; only `accept_call()` records. Declines are remembered per call/meeting (session memory). Accepted calendar meetings record through the assist path under the meeting's identity; `_monitor_step` stops them at meeting end — the pet no longer calls `agent._tick` (which still drives the headless Windows loop). Live transcript window: short `ASSIST_CHUNK_DURATION` chunks transcribed as they land, timestamps re-stamped. Summaries, action items, history search, Notion retry all in-menu. `audio_recorder_mac.py` (`MacAudioRecorder`, subclass of `AudioRecorder`) captures via sounddevice — prefers the "Meeting Capture" aggregate (ch0 = mic, ch1 = BlackHole system audio; created once by `swift setup_audio_capture.swift`, liveness probed via its BlackHole subdevice since the aggregate itself is idle until opened), then "Microsoft Teams Audio" / BlackHole loopback, falls back to the mic. During headphone calls the user selects "Meeting Output" (multi-output: headphones + BlackHole) as the system/Teams speaker so BlackHole carries the remote side. Whisper language is pinned via `WHISPER_LANGUAGE` (default `en`) — auto-detect hallucinates random languages on faint/noisy audio. `main.create_recorder()` is the platform factory. `pet_app.py --install-app` makes ~/Applications/MeetingPet.app; `--install-login` adds a LaunchAgent. Tests: `test_pet.py`. Pet shows on normal Spaces; it does not float over fullscreen apps.
 
 ## Key Data Types
 
@@ -61,6 +66,7 @@ calendar_watcher → audio_recorder → transcriber (Whisper) → orca_summarize
 - `main.process_stored_meeting` records `notion_page_id` via `store.set_notion_page` immediately after page creation and BEFORE the transcript upload: a crash mid-publish must reuse that page on retry, never create a duplicate
 - GPT fallback truncates transcripts at 120,000 characters
 - Orca agent runs from the empty sandbox `~/.meetingassist/summarize/` with a transcript COPY: meeting speech is untrusted input; never launch the summarizing agent from the project dir (prompt injection could reach `.env`/token caches)
+- Pet recording consent: detection only ever raises a join prompt (`pending_call`); recording starts solely from `accept_call()` or a manual start. Never re-introduce auto-start in `_detect_step`/`_monitor_step`
 - `get_incomplete()` excludes live `recording` rows (retry must never settle an in-flight recording); crashed recordings are settled by `recover_stale_recordings()` at startup
 - Notion writes are idempotent under lost responses: `_create_page` re-finds the page by its `Meeting ID` property between attempts, transcript appends recount-and-resume instead of blind retry, and `verify()` spot-checks the first chunk's content (not just the count)
 - `process_stored_meeting` holds a per-meeting `threading.Lock`: concurrent callers (pet retry menu + `_finish` + monitor) skip instead of double-publishing
@@ -83,6 +89,8 @@ calendar_watcher → audio_recorder → transcriber (Whisper) → orca_summarize
 | `OPENAI_API_KEY` | Yes | — | Whisper (+ GPT fallback) |
 | `NOTION_TOKEN` | Yes | — | Notion integration token |
 | `NOTION_DATABASE_ID` | Yes | — | 32-char hex from database URL |
+| `FIREFLIES_API_KEY` | No | — | Set to upload recordings to Fireflies.ai (paid plan Pro+ required) |
+| `FIREFLIES_TRANSCRIPT_WAIT` | No | `900` | Seconds to wait for the Fireflies transcript before summarizing without it (0 = one immediate check) |
 | `SUMMARIZER` | No | `orca` | `orca` (Claude via Orca harness) or `openai` |
 | `ORCA_CLI` | No | `orca` | Orca CLI executable |
 | `ORCA_AGENT` | No | `claude` | Orca agent id |
