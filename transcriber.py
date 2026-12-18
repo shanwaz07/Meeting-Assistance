@@ -38,6 +38,7 @@ class MeetingSummary:
     unresolved_questions: list[str] = field(default_factory=list)
     follow_up: list[str] = field(default_factory=list)
     follow_up_date: str = ""
+    transcript_conflicts: list[str] = field(default_factory=list)  # cross-source disagreements
     transcript: str = ""
     sentiment: str = ""
     key_quotes: list[str] = field(default_factory=list)
@@ -66,11 +67,17 @@ class Transcriber:
 
         try:
             with open(audio_path, "rb") as f:
+                kwargs = {}
+                if config.WHISPER_LANGUAGE:
+                    # Pin the language: on noisy/faint audio Whisper's
+                    # auto-detect hallucinates random languages per chunk.
+                    kwargs["language"] = config.WHISPER_LANGUAGE
                 response = self.client.audio.transcriptions.create(
                     model=config.WHISPER_MODEL,
                     file=f,
                     response_format="verbose_json",
                     timestamp_granularities=["segment"],
+                    **kwargs,
                 )
 
             # Extract text with timestamps
@@ -160,9 +167,12 @@ class Summarizer:
         self.client = OpenAI(api_key=config.OPENAI_API_KEY)
 
     def summarize(self, transcript: str, meeting_title: str = "",
-                  transcript_path=None) -> MeetingSummary:
+                  transcript_path=None,
+                  extra_transcripts: dict[str, str] | None = None) -> MeetingSummary:
         """Generate a structured summary from a meeting transcript.
-        (transcript_path is accepted for interface parity with OrcaSummarizer.)"""
+        (transcript_path is accepted for interface parity with OrcaSummarizer.)
+        extra_transcripts maps a source name to another transcript of the
+        same meeting; sources are cross-referenced, conflicts flagged."""
         if not transcript.strip():
             logger.warning("Empty transcript, skipping summarization")
             return MeetingSummary(title=meeting_title, transcript="(empty)")
@@ -185,7 +195,8 @@ Given a meeting transcript, extract and return a JSON object with these fields:
   "topics_discussed": ["Main topics/themes covered"],
   "follow_up_date": "Next meeting date if mentioned, otherwise empty string",
   "sentiment": "Overall meeting tone: positive, neutral, tense, or mixed",
-  "key_quotes": ["Notable or important direct quotes from the meeting (max 5)"]
+  "key_quotes": ["Notable or important direct quotes from the meeting (max 5)"],
+  "transcript_conflicts": ["Facts the transcript sources disagree on, naming each source and its version; empty when sources agree or there is one source"]
 }
 
 Rules:
@@ -195,12 +206,23 @@ Rules:
 - Action items should be specific and actionable
 - Include ALL action items, even implied ones ("I'll send that over" = action item)
 - If the transcript quality is poor, note this but do your best
+- If several transcript sources are given, they cover the SAME meeting from
+  different recorders: prefer facts confirmed by more than one source, never
+  invent what no transcript contains, and when sources disagree on a fact add
+  an entry to transcript_conflicts naming each source and its version instead
+  of silently choosing. Produce ONE consolidated summary without duplicates.
 - Return ONLY valid JSON, no markdown, no backticks"""
 
+        # Bound the total prompt: extras capped per source, primary gets the rest.
+        extras_text = "".join(
+            f"\n\n--- {source} transcript ---\n{text[:40_000]}"
+            for source, text in (extra_transcripts or {}).items() if text
+        )
+        primary_budget = max(20_000, 120_000 - len(extras_text))
         user_prompt = f"""Meeting title from calendar: {meeting_title or 'Unknown'}
 
-Transcript:
-{transcript[:120000]}"""  # Truncate very long transcripts
+--- primary transcript ---
+{transcript[:primary_budget]}{extras_text}"""
 
         try:
             response = self.client.chat.completions.create(
@@ -223,6 +245,7 @@ Transcript:
                 attendees_mentioned=result.get("attendees_mentioned", []),
                 topics_discussed=result.get("topics_discussed", []),
                 follow_up_date=result.get("follow_up_date", ""),
+                transcript_conflicts=result.get("transcript_conflicts", []) or [],
                 transcript=transcript,
                 sentiment=result.get("sentiment", ""),
                 key_quotes=result.get("key_quotes", []),

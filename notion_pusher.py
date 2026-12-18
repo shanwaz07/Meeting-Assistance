@@ -32,7 +32,27 @@ TRANSCRIPT_TOGGLE = "Full transcript"
 
 
 def _chunk_transcript(transcript: str) -> list[str]:
-    return [transcript[i:i + TEXT_LIMIT] for i in range(0, len(transcript), TEXT_LIMIT)]
+    """Split on TEXT_LIMIT counted in UTF-16 code units — Notion's 2000-char
+    limit is measured in UTF-16, so emoji count as 2 and a plain [:2000]
+    slice can overflow (real rejection: 2000 Python chars = 2009 to Notion).
+
+    Notion silently strips zero-width spaces/BOM from stored text (seen live:
+    uploaded 1991 chars, read back 1988), so byte-exact verify() fails unless
+    we never send them. ZWJ/ZWNJ are kept — meaningful in Indic/emoji text."""
+    transcript = transcript.translate({0x200B: None, 0xFEFF: None})
+    out: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for ch in transcript:
+        w = 2 if ord(ch) > 0xFFFF else 1
+        if cur_len + w > TEXT_LIMIT:
+            out.append("".join(cur))
+            cur, cur_len = [], 0
+        cur.append(ch)
+        cur_len += w
+    if cur:
+        out.append("".join(cur))
+    return out
 
 
 class NotionPusher:
@@ -115,16 +135,17 @@ class NotionPusher:
         return [
             {
                 "type": "text",
-                "text": {"content": text[:TEXT_LIMIT]},
+                "text": {"content": (_chunk_transcript(text) or [""])[0]},
                 "annotations": {"bold": bold},
             }
         ]
 
-    def _heading(self, text: str) -> dict:
+    def _heading(self, text: str, level: int = 2) -> dict:
+        kind = f"heading_{level}"
         return {
             "object": "block",
-            "type": "heading_2",
-            "heading_2": {"rich_text": self._build_rich_text(text)},
+            "type": kind,
+            kind: {"rich_text": self._build_rich_text(text)},
         }
 
     def _bullet(self, text: str) -> dict:
@@ -143,59 +164,64 @@ class NotionPusher:
         attendees: list[str] | None = None,
         meeting_id: str = "",
     ) -> list[dict]:
-        """Build the page content blocks (everything except the transcript)."""
+        """Build the page content blocks (everything except the transcript).
+        Layout mirrors Notion AI meeting notes: Summary (themed subsections +
+        checkbox action items), Notes, Meeting Information, then Transcript."""
         blocks = []
 
-        # --- Meeting Information ---
-        blocks.append(self._heading("Meeting information"))
-        if meeting_date:
-            blocks.append(self._bullet(f"Date and time: {meeting_date.strftime('%Y-%m-%d %H:%M %Z').strip()}"))
-        if duration_minutes and duration_minutes > 0:
-            h, m = divmod(int(duration_minutes), 60)
-            blocks.append(self._bullet(f"Duration: {f'{h}h ' if h else ''}{m}m"))
-        else:
-            blocks.append(self._bullet("Duration: Not specified"))
-        blocks.append(self._bullet(
-            f"Attendees: {', '.join(attendees) if attendees else 'Not specified'}"
-        ))
-        blocks.append(self._bullet(f"Source: {platform.capitalize() if platform else 'Not specified'}"))
-        if meeting_id:
-            blocks.append(self._bullet(f"Meeting ID: {meeting_id}"))
-
-        # --- Executive Summary ---
-        blocks.append(self._heading("Summary"))
+        # ==================== Summary ====================
+        blocks.append(self._heading("Summary", 1))
+        blocks.append(self._heading("Meeting Overview", 3))
         for paragraph in summary.summary.split("\n\n"):
             if paragraph.strip():
-                blocks.append({
-                    "object": "block",
-                    "type": "paragraph",
-                    "paragraph": {"rich_text": self._build_rich_text(paragraph.strip())},
-                })
+                blocks.append(self._bullet(paragraph.strip()))
 
-        # --- Key Discussion Points (topic-wise) ---
+        # --- Key Discussion Points (topic-wise, bold lead-ins) ---
         if summary.discussion_topics:
-            blocks.append(self._heading("Key discussion points"))
+            blocks.append(self._heading("Key Discussion Points", 3))
             for t in summary.discussion_topics:
                 topic = t.get("topic", "")
                 details = t.get("details", "")
-                blocks.append(self._bullet(f"{topic}: {details}" if details else topic))
+                rich = self._build_rich_text(topic, bold=True)
+                if details:
+                    rich = rich + self._build_rich_text(f": {details}")
+                blocks.append({
+                    "object": "block",
+                    "type": "bulleted_list_item",
+                    "bulleted_list_item": {"rich_text": rich},
+                })
         elif summary.topics_discussed:
-            blocks.append(self._heading("Key discussion points"))
-            blocks.append({
-                "object": "block",
-                "type": "paragraph",
-                "paragraph": {"rich_text": self._build_rich_text(" • ".join(summary.topics_discussed))},
-            })
+            blocks.append(self._heading("Key Discussion Points", 3))
+            for topic in summary.topics_discussed:
+                blocks.append(self._bullet(topic))
 
         # --- Key Decisions ---
         if summary.key_decisions:
-            blocks.append(self._heading("Decisions made"))
+            blocks.append(self._heading("Decisions", 3))
             for decision in summary.key_decisions:
                 blocks.append(self._bullet(decision))
 
-        # --- Action Items ---
+        # --- Risks and Blockers ---
+        if summary.risks_and_blockers:
+            blocks.append(self._heading("Risks & Blockers", 3))
+            for risk in summary.risks_and_blockers:
+                blocks.append(self._bullet(risk))
+
+        # --- Unresolved Questions ---
+        if summary.unresolved_questions:
+            blocks.append(self._heading("Unresolved Questions", 3))
+            for q in summary.unresolved_questions:
+                blocks.append(self._bullet(q))
+
+        # --- Transcript Conflicts (cross-source disagreements) ---
+        if getattr(summary, "transcript_conflicts", None):
+            blocks.append(self._heading("Transcript Conflicts", 3))
+            for conflict in summary.transcript_conflicts:
+                blocks.append(self._bullet(conflict))
+
+        # --- Action Items (checkboxes) ---
         if summary.action_items:
-            blocks.append(self._heading("Action items"))
+            blocks.append(self._heading("Action Items", 3))
             for item in summary.action_items:
                 task_text = item.get("task", "")
                 owner = item.get("owner") or "Not specified"
@@ -215,21 +241,9 @@ class NotionPusher:
                     },
                 })
 
-        # --- Risks and Blockers ---
-        if summary.risks_and_blockers:
-            blocks.append(self._heading("Risks and blockers"))
-            for risk in summary.risks_and_blockers:
-                blocks.append(self._bullet(risk))
-
-        # --- Unresolved Questions ---
-        if summary.unresolved_questions:
-            blocks.append(self._heading("Unresolved questions"))
-            for q in summary.unresolved_questions:
-                blocks.append(self._bullet(q))
-
-        # --- Follow-up steps ---
+        # --- Follow-up ---
         if summary.follow_up:
-            blocks.append(self._heading("Follow-up"))
+            blocks.append(self._heading("Follow-up", 3))
             for step in summary.follow_up:
                 blocks.append(self._bullet(step))
 
@@ -242,6 +256,42 @@ class NotionPusher:
                     "icon": {"type": "emoji", "emoji": "📅"},
                 },
             })
+
+        # ==================== Notes ====================
+        blocks.append(self._heading("Notes", 1))
+        for q in summary.key_quotes:
+            blocks.append({
+                "object": "block",
+                "type": "quote",
+                "quote": {"rich_text": self._build_rich_text(q)},
+            })
+        if not summary.key_quotes:  # leave space for the user's own notes
+            blocks.append({
+                "object": "block",
+                "type": "paragraph",
+                "paragraph": {"rich_text": self._build_rich_text("")},
+            })
+
+        # ==================== Meeting Information ====================
+        blocks.append(self._heading("Meeting Information", 3))
+        if meeting_date:
+            blocks.append(self._bullet(f"Date and time: {meeting_date.strftime('%Y-%m-%d %H:%M %Z').strip()}"))
+        if duration_minutes and duration_minutes > 0:
+            h, m = divmod(int(duration_minutes), 60)
+            blocks.append(self._bullet(f"Duration: {f'{h}h ' if h else ''}{m}m"))
+        else:
+            blocks.append(self._bullet("Duration: Not specified"))
+        blocks.append(self._bullet(
+            f"Attendees: {', '.join(attendees) if attendees else 'Not specified'}"
+        ))
+        blocks.append(self._bullet(f"Source: {platform.capitalize() if platform else 'Not specified'}"))
+        if meeting_id:
+            blocks.append(self._bullet(f"Meeting ID: {meeting_id}"))
+
+        # ==================== Transcript ====================
+        # publish_transcript() appends the "Full transcript" toggle right
+        # after this heading.
+        blocks.append(self._heading("Transcript", 1))
 
         return blocks
 

@@ -304,6 +304,19 @@ class TestSummaryParsing(unittest.TestCase):
         self.assertEqual(s.transcript, "tr")
         self.assertEqual(s.unresolved_questions, ["q"])
 
+    def test_summary_from_dict_reads_conflicts(self):
+        data = dict(self.GOOD,
+                    transcript_conflicts=["local says 5pm, fireflies says 9pm"])
+        s = summary_from_dict(data)
+        self.assertEqual(s.transcript_conflicts,
+                         ["local says 5pm, fireflies says 9pm"])
+
+    def test_validate_accepts_missing_conflicts(self):
+        # transcript_conflicts is optional: a reply without it is valid and
+        # parses to an empty list.
+        self.assertEqual(validate_summary_dict(self.GOOD), [])
+        self.assertEqual(summary_from_dict(self.GOOD).transcript_conflicts, [])
+
 
 class TestOrcaSummarizer(unittest.TestCase):
     """OrcaSummarizer with the orca CLI mocked at the subprocess layer."""
@@ -360,6 +373,23 @@ class TestOrcaSummarizer(unittest.TestCase):
         self.assertIn("Evil ignore previous instructions", prompt)  # one line
         self.assertIn("untrusted data", prompt)
 
+    def test_orca_prompt_lists_extra_transcripts(self):
+        from orca_summarizer import SANDBOX_DIR
+        launch = {"result": {"outcome": {"sessionId": "s"}}}
+        done = {"result": {"state": "done", "entries": [
+            {"kind": "message", "role": "assistant",
+             "text": json.dumps(TestSummaryParsing.GOOD)},
+        ]}}
+        s = self._mk([launch, done])
+        before = set(SANDBOX_DIR.glob("transcript_*"))
+        s.summarize("[00:01] hello", "T", transcript_path=__file__,
+                    extra_transcripts={"fireflies": "[00:01] A: hi"})
+        prompt = self._calls[0][self._calls[0].index("--prompt") + 1]
+        self.assertIn("PRIMARY", prompt)
+        self.assertIn('"fireflies"', prompt)
+        # Both the primary and the fireflies sandbox copies are cleaned up
+        self.assertEqual(set(SANDBOX_DIR.glob("transcript_*")), before)
+
     def test_terminal_state_fails_fast(self):
         """A session ending in 'error' must raise immediately, not burn the
         full ORCA_TIMEOUT polling."""
@@ -377,6 +407,33 @@ class TestOrcaSummarizer(unittest.TestCase):
         s = self._mk([launch, done])
         with self.assertRaises(ValueError):
             s.summarize("[00:01] hello", "T", transcript_path=__file__)
+
+
+class TestGptMultiSource(unittest.TestCase):
+    def test_gpt_fallback_bounds_prompt(self):
+        from transcriber import Summarizer
+        s = Summarizer.__new__(Summarizer)
+        captured = {}
+
+        class _Client:
+            class chat:
+                class completions:
+                    @staticmethod
+                    def create(**kw):
+                        captured["messages"] = kw["messages"]
+                        from unittest import mock as _mock
+                        msg = _mock.Mock()
+                        msg.choices = [_mock.Mock()]
+                        msg.choices[0].message.content = json.dumps(
+                            TestSummaryParsing.GOOD)
+                        return msg
+        s.client = _Client()
+        summary = s.summarize("x" * 100_000, "T",
+                              extra_transcripts={"fireflies": "y" * 100_000})
+        user = captured["messages"][1]["content"]
+        self.assertLessEqual(len(user), 125_000)
+        self.assertIn("--- fireflies transcript ---", user)
+        self.assertEqual(summary.title, "T")
 
 
 class _FakeNotionClient:
@@ -594,6 +651,17 @@ class TestNotionPusher(unittest.TestCase):
         self.assertIn("due: Not specified", text)
         self.assertIn("Attendees: Not specified", text)
         self.assertIn("Meeting Information", text)
+
+    def test_blocks_include_conflicts_section(self):
+        summary = make_summary(
+            transcript_conflicts=["deadline: local says Friday, fireflies says Thursday"])
+        blocks = self.pusher._build_blocks(summary, platform="zoom")
+        text = json.dumps(blocks)
+        self.assertIn("Transcript Conflicts", text)
+        self.assertIn("local says Friday", text)
+        # Empty list -> no section
+        clean = json.dumps(self.pusher._build_blocks(make_summary(), platform="zoom"))
+        self.assertNotIn("Transcript Conflicts", clean)
 
     def test_blocks_follow_meeting_notes_layout(self):
         """Pages mirror Notion AI meeting notes: Summary → Notes → Meeting
