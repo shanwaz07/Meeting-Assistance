@@ -790,6 +790,9 @@ def attach_chorus(meeting_id: str, file: str, store=None) -> bool:
         # A Notion page body is never rewritten on reuse, so any state where
         # the page may already exist (published, mid-publish, or a stored
         # page id from a failed publish) would silently drop the new summary.
+        if row.get("status") == "recording":
+            logger.error("Meeting is still recording; attach after it finishes.")
+            return False
         if row.get("status") in ("published", "publishing") or row.get("notion_page_id"):
             logger.error(
                 "A Notion page already exists for this meeting; its body would "
@@ -798,10 +801,7 @@ def attach_chorus(meeting_id: str, file: str, store=None) -> bool:
             return False
         text = _read_transcript_text(Path(file))
         store.set_aux_transcript(meeting_id, "chorus", text)
-        store._conn.execute(
-            "UPDATE meetings SET summary_json = '', status = 'transcribed', "
-            "error = '' WHERE id = ?", (meeting_id,))
-        store._conn.commit()
+        store.reset_for_resummary(meeting_id)
         logger.info("Chorus transcript attached — regenerate the summary with: "
                     "python main.py --retry-failed")
         return True

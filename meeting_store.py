@@ -170,6 +170,14 @@ class MeetingStore:
         ))
         self._conn.commit()
 
+    def reset_for_resummary(self, meeting_id: str) -> None:
+        """Clear the stored summary and queue the meeting for
+        re-summarization (status back to 'transcribed')."""
+        self._conn.execute(
+            "UPDATE meetings SET summary_json = '', status = 'transcribed', "
+            "error = '' WHERE id = ?", (meeting_id,))
+        self._conn.commit()
+
     def set_status(self, meeting_id: str, status: str, error: str = "") -> None:
         self._conn.execute(
             "UPDATE meetings SET status = ?, error = ? WHERE id = ?",

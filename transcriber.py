@@ -237,6 +237,10 @@ Rules:
 
             result = json.loads(response.choices[0].message.content)
 
+            conflicts = result.get("transcript_conflicts") or []
+            if not isinstance(conflicts, list):
+                conflicts = [conflicts]
+
             summary = MeetingSummary(
                 title=result.get("title", meeting_title),
                 summary=result.get("summary", ""),
@@ -245,7 +249,7 @@ Rules:
                 attendees_mentioned=result.get("attendees_mentioned", []),
                 topics_discussed=result.get("topics_discussed", []),
                 follow_up_date=result.get("follow_up_date", ""),
-                transcript_conflicts=result.get("transcript_conflicts", []) or [],
+                transcript_conflicts=[str(c) for c in conflicts],
                 transcript=transcript,
                 sentiment=result.get("sentiment", ""),
                 key_quotes=result.get("key_quotes", []),

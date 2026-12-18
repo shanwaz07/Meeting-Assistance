@@ -163,6 +163,22 @@ class TestTranscriptFetch(unittest.TestCase):
                 self.pusher.wait_for_transcript("ff1", timeout=60, poll_interval=0.01),
                 "[00:01] A: hi")
 
+    def test_graphql_nonfatal_error_keeps_message(self):
+        # The final raise must surface the actual API error, not claim the
+        # API was unreachable.
+        resp = mock.Mock()
+        resp.status_code = 200
+        resp.json.return_value = {"errors": [{
+            "message": "server hiccup",
+            "extensions": {"code": "internal_error"}}]}
+        with mock.patch("fireflies_pusher.requests.post", return_value=resp), \
+             mock.patch("fireflies_pusher.time.sleep"):
+            with self.assertRaises(FirefliesError) as ctx:
+                self.pusher._graphql("query q", {})
+        self.assertIn("server hiccup", str(ctx.exception))
+        self.assertNotIn("unreachable", str(ctx.exception))
+        self.assertEqual(ctx.exception.code, "internal_error")
+
     def test_wait_for_transcript_aborts(self):
         with mock.patch.object(self.pusher, "fetch_transcript",
                                return_value=None) as fetch, \

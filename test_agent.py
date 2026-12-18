@@ -97,6 +97,18 @@ class TestMeetingStore(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    def test_reset_for_resummary(self):
+        m = make_meeting()
+        self.store.upsert_meeting(m, status="recorded")
+        self.store.set_transcript(m.id, "[00:01] hi", "")
+        self.store.save_summary(m.id, make_summary())
+        self.store.set_status(m.id, "failed", "boom")
+        self.store.reset_for_resummary(m.id)
+        row = self.store.get_meeting(m.id)
+        self.assertEqual(row["status"], "transcribed")
+        self.assertEqual(row["summary_json"], "")
+        self.assertEqual(row["error"], "")
+
     def test_pipeline_stages_and_retry_state(self):
         m = make_meeting()
         self.store.upsert_meeting(m, status="recorded", audio_files=["a.wav"])
@@ -442,6 +454,16 @@ class TestAttachChorus(unittest.TestCase):
         self.assertEqual(row["chorus_transcript"], "")
         self.assertEqual(row["status"], "published")
 
+    def test_attach_chorus_recording_refuses(self):
+        # Attaching mid-recording would settle an in-flight recording.
+        from main import attach_chorus
+        m = make_meeting()
+        self.store.upsert_meeting(m, status="recording")
+        self.assertFalse(attach_chorus(m.id, str(self.file), store=self.store))
+        row = self.store.get_meeting(m.id)
+        self.assertEqual(row["status"], "recording")
+        self.assertEqual(row["chorus_transcript"], "")
+
     def test_attach_chorus_unknown_meeting(self):
         from main import attach_chorus
         self.assertFalse(attach_chorus("nope", str(self.file), store=self.store))
@@ -507,6 +529,29 @@ class TestGptMultiSource(unittest.TestCase):
         self.assertLessEqual(len(user), 125_000)
         self.assertIn("--- fireflies transcript ---", user)
         self.assertEqual(summary.title, "T")
+
+    def test_gpt_fallback_coerces_conflicts(self):
+        # GPT may return a bare string for transcript_conflicts; a string
+        # would iterate char-by-char into Notion bullets.
+        from transcriber import Summarizer
+        s = Summarizer.__new__(Summarizer)
+        bad = dict(TestSummaryParsing.GOOD)
+        bad["transcript_conflicts"] = "sources disagree on launch date"
+
+        class _Client:
+            class chat:
+                class completions:
+                    @staticmethod
+                    def create(**kw):
+                        from unittest import mock as _mock
+                        msg = _mock.Mock()
+                        msg.choices = [_mock.Mock()]
+                        msg.choices[0].message.content = json.dumps(bad)
+                        return msg
+        s.client = _Client()
+        summary = s.summarize("x", "T")
+        self.assertEqual(summary.transcript_conflicts,
+                         ["sources disagree on launch date"])
 
 
 class _FakeNotionClient:

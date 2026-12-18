@@ -119,6 +119,8 @@ class FirefliesPusher:
             logger.warning(f"Fireflies call failed (attempt {attempt + 1}/3): "
                            f"{last}; retrying in {delay}s")
             time.sleep(delay)
+        if isinstance(last, FirefliesError):
+            raise last  # real API error: keep its message and code
         raise FirefliesError(f"Fireflies API unreachable: {last}")
 
     # ------------------------------------------------------------------
