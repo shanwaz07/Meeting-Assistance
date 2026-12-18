@@ -180,6 +180,7 @@ class TestPipelineIntegration(unittest.TestCase):
         self.agent.summarizer = _StubSummarizer()
         self.agent.fireflies = mock.Mock()
         self.agent.fireflies.push.return_value = ("ff123", "https://app.fireflies.ai/view/ff123")
+        self.agent.fireflies.wait_for_transcript.return_value = None
 
         self.meeting = make_meeting()
         wav = _make_wav(Path(self.tmp.name) / "a.wav")
@@ -202,12 +203,44 @@ class TestPipelineIntegration(unittest.TestCase):
         self.assertTrue(self.agent.process_stored_meeting(self.meeting.id))
         self.assertEqual(self.agent.fireflies.push.call_count, 1)
 
+    def test_summarizer_receives_fireflies_transcript(self):
+        self.agent.fireflies.wait_for_transcript.return_value = "[00:01] A: hi"
+        self.assertTrue(self.agent.process_stored_meeting(self.meeting.id))
+        self.assertEqual(self.agent.summarizer.extra, {"fireflies": "[00:01] A: hi"})
+        row = self.agent.store.get_meeting(self.meeting.id)
+        self.assertEqual(row["fireflies_transcript"], "[00:01] A: hi")
+        self.assertEqual(row["status"], "published")
+
+    def test_pipeline_publishes_when_transcript_never_ready(self):
+        self.agent.fireflies.wait_for_transcript.return_value = None
+        self.assertTrue(self.agent.process_stored_meeting(self.meeting.id))
+        self.assertEqual(self.agent.summarizer.extra, {})
+        self.assertEqual(
+            self.agent.store.get_meeting(self.meeting.id)["status"], "published")
+
+    def test_chorus_dropfile_picked_up(self):
+        from config import config
+        self.agent.fireflies = None
+        tdir = Path(self.tmp.name) / "transcripts"
+        tdir.mkdir()
+        (tdir / f"{self.meeting.id}.chorus.txt").write_text(
+            "[00:02] C: chorus view", encoding="utf-8")
+        with mock.patch.object(config, "TRANSCRIPTS_DIR", tdir):
+            self.assertTrue(self.agent.process_stored_meeting(self.meeting.id))
+        self.assertEqual(self.agent.summarizer.extra,
+                         {"chorus": "[00:02] C: chorus view"})
+        row = self.agent.store.get_meeting(self.meeting.id)
+        self.assertEqual(row["chorus_transcript"], "[00:02] C: chorus view")
+        self.assertEqual(row["status"], "published")
+
     def test_upload_failure_keeps_meeting_retryable(self):
         self.agent.fireflies.push.side_effect = FirefliesError("outage")
         self.assertFalse(self.agent.process_stored_meeting(self.meeting.id))
         row = self.agent.store.get_meeting(self.meeting.id)
         self.assertEqual(row["status"], "failed")
         self.assertIn("fireflies", row["error"])
+        # Upload now runs before summarization: nothing half-summarized
+        self.assertEqual(row["summary_json"], "")
 
         # Retry after recovery: publishes, no duplicate Notion page
         self.agent.fireflies.push.side_effect = None

@@ -726,9 +726,12 @@ class _StubNotion:
 class _StubSummarizer:
     def __init__(self):
         self.calls = 0
+        self.extra = None  # extra_transcripts seen on the last call
 
-    def summarize(self, transcript, title="", transcript_path=None):
+    def summarize(self, transcript, title="", transcript_path=None,
+                  extra_transcripts=None):
         self.calls += 1
+        self.extra = extra_transcripts
         return make_summary(transcript=transcript)
 
 

@@ -38,10 +38,19 @@ class Config:
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
     GPT_MODEL: str = os.getenv("GPT_MODEL", "gpt-4o")
     WHISPER_MODEL: str = os.getenv("WHISPER_MODEL", "whisper-1")
+    # ISO-639-1 hint ("en"); empty = Whisper auto-detect
+    WHISPER_LANGUAGE: str = os.getenv("WHISPER_LANGUAGE", "en")
 
     # Notion
     NOTION_TOKEN: str = os.getenv("NOTION_TOKEN", "")
     NOTION_DATABASE_ID: str = os.getenv("NOTION_DATABASE_ID", "")
+
+    # Fireflies.ai (optional): set the API key to also upload each finished
+    # recording to your Fireflies account (needs a paid Fireflies plan).
+    FIREFLIES_API_KEY: str = os.getenv("FIREFLIES_API_KEY", "")
+    # How long to wait for Fireflies to process its transcript before
+    # summarizing without it (seconds; 0 = one immediate check, no waiting).
+    FIREFLIES_TRANSCRIPT_WAIT: int = int(os.getenv("FIREFLIES_TRANSCRIPT_WAIT", "900"))
 
     # Calendar
     CALENDAR_PROVIDER: str = os.getenv("CALENDAR_PROVIDER", "microsoft")

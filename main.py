@@ -57,6 +57,11 @@ logging.basicConfig(
 logger = logging.getLogger("meeting-agent")
 
 
+def _safe_id(meeting_id: str) -> str:
+    """Meeting id as a safe filename stem (shared by transcript + drop files)."""
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in meeting_id)[:80]
+
+
 def create_recorder(output_dir, chunk_duration):
     """Platform factory: WASAPI loopback on Windows, Core Audio on macOS."""
     if sys.platform == "darwin":
@@ -76,6 +81,7 @@ class MeetingAgent:
         self.transcriber = None
         self.summarizer = None
         self.notion = None
+        self.fireflies = None
         self.store = None
         self.active_meeting = None
         self._processed_meetings: set[str] = set()
@@ -148,6 +154,11 @@ class MeetingAgent:
         logger.info("Initializing Notion pusher...")
         from notion_pusher import NotionPusher
         self.notion = NotionPusher()
+
+        if config.FIREFLIES_API_KEY:
+            from fireflies_pusher import FirefliesPusher
+            self.fireflies = FirefliesPusher()
+            logger.info("Fireflies pusher enabled (recordings will be uploaded)")
 
         logger.info("Initializing local meeting store...")
         from meeting_store import MeetingStore
@@ -254,12 +265,19 @@ class MeetingAgent:
         if row.get("summary_json"):
             summary = summary_from_dict(_json.loads(row["summary_json"]), transcript=transcript)
         else:
-            logger.info("Step 2/3: Generating summary...")
+            # Gather secondary transcripts first (Fireflies upload + fetch,
+            # Chorus drop-file) so the summary cross-references all sources.
+            extras = self._collect_aux_transcripts(meeting_id)
+            if extras is None:
+                return False  # Fireflies upload failed; row already 'failed'
+            logger.info("Step 2/3: Generating summary"
+                        + (f" (sources: local + {', '.join(extras)})" if extras else "..."))
             self.store.set_status(meeting_id, "summarizing")
             try:
                 summary = self.summarizer.summarize(
                     transcript, row["title"],
                     transcript_path=row.get("transcript_path") or None,
+                    extra_transcripts=extras,
                 )
             except Exception as e:
                 self.store.set_status(meeting_id, "failed", f"summarization: {e}")
@@ -301,10 +319,7 @@ class MeetingAgent:
 
                 self.notion.publish_transcript(page_id, transcript)
 
-                if self.notion.verify(page_id, transcript):
-                    self.store.set_notion_url(meeting_id, page_url)
-                    logger.info(f"✓ Meeting notes pushed to Notion: {page_url}")
-                else:
+                if not self.notion.verify(page_id, transcript):
                     self.store.set_status(meeting_id, "failed",
                                           "notion verification failed (page exists but "
                                           "content incomplete; run --retry-failed)")
@@ -315,15 +330,85 @@ class MeetingAgent:
                                       "locally; run --retry-failed)")
                 return False
 
+            # Fireflies upload runs BEFORE the meeting is marked published, so
+            # a failure here keeps the row retryable; Notion re-verification on
+            # retry is idempotent and cheap.
+            if not self._push_fireflies(meeting_id):
+                return False
+
+            self.store.set_notion_url(meeting_id, page_url)
+            logger.info(f"✓ Meeting notes pushed to Notion: {page_url}")
+
         logger.info(f"Processing complete for: {row['title']}")
         logger.info("-" * 40)
         return True
 
+    def _push_fireflies(self, meeting_id: str) -> bool:
+        """Upload the recording to Fireflies (when enabled). Returns False only
+        on a real upload failure — disabled, already-uploaded, or audio already
+        deleted by retention all return True so publishing proceeds."""
+        if not self.fireflies:
+            return True
+        row = self.store.get_meeting(meeting_id)
+        if not row or row.get("fireflies_meeting_id"):
+            return True  # already uploaded on a previous attempt
+        audio = [Path(f) for f in row.get("audio_files", []) if Path(f).exists()]
+        if not audio:
+            logger.warning("Fireflies: no audio files on disk for "
+                           f"{meeting_id}; skipping upload")
+            return True
+        try:
+            ff_id, ff_url = self.fireflies.push(meeting_id, row["title"], audio)
+        except Exception as e:
+            self.store.set_status(meeting_id, "failed",
+                                  f"fireflies upload failed: {e} "
+                                  "(run --retry-failed)")
+            return False
+        self.store.set_fireflies(meeting_id, ff_id, ff_url)
+        logger.info(f"✓ Recording uploaded to Fireflies: {ff_url}")
+        return True
+
+    def _collect_aux_transcripts(self, meeting_id: str) -> dict[str, str] | None:
+        """Gather secondary transcripts before summarization: upload to
+        Fireflies and poll its transcript back, and pick up a manually
+        exported Chorus transcript (TRANSCRIPTS_DIR/<safe_id>.chorus.txt).
+        Returns {source: text}; None when the Fireflies upload failed (the
+        row is already marked 'failed' and retryable)."""
+        row = self.store.get_meeting(meeting_id)
+        if not row:
+            return {}
+
+        if self.fireflies and not (row.get("fireflies_transcript") or "").strip():
+            if not self._push_fireflies(meeting_id):
+                return None
+            ff_id = (self.store.get_meeting(meeting_id) or {}).get("fireflies_meeting_id")
+            if ff_id:
+                try:
+                    text = self.fireflies.wait_for_transcript(
+                        ff_id, timeout=config.FIREFLIES_TRANSCRIPT_WAIT)
+                except Exception as e:
+                    logger.warning(f"Fireflies transcript fetch failed: {e}")
+                    text = None
+                if isinstance(text, str) and text.strip():
+                    self.store.set_aux_transcript(meeting_id, "fireflies", text)
+                else:
+                    logger.info("Fireflies transcript not ready; summarizing without it")
+
+        if not (row.get("chorus_transcript") or "").strip():
+            drop = config.TRANSCRIPTS_DIR / f"{_safe_id(meeting_id)}.chorus.txt"
+            if drop.exists():
+                self.store.set_aux_transcript(
+                    meeting_id, "chorus", drop.read_text(encoding="utf-8"))
+                logger.info(f"Chorus transcript attached from {drop.name}")
+
+        row = self.store.get_meeting(meeting_id)
+        return {s: row[f"{s}_transcript"] for s in ("fireflies", "chorus")
+                if (row.get(f"{s}_transcript") or "").strip()}
+
     @staticmethod
     def _save_transcript_file(meeting_id: str, transcript: str) -> Path:
         config.TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-        safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in meeting_id)[:80]
-        path = config.TRANSCRIPTS_DIR / f"{safe_id}.txt"
+        path = config.TRANSCRIPTS_DIR / f"{_safe_id(meeting_id)}.txt"
         path.write_text(transcript, encoding="utf-8")
         return path
 
@@ -370,6 +455,20 @@ class MeetingAgent:
             pass
         return True  # Default to True if we can't check
 
+    def _should_record(self, meeting) -> bool:
+        """False when this meeting was already recorded/processed.
+
+        The DB check makes this survive restarts: _processed_meetings is
+        memory-only, and re-recording a meeting that already holds a
+        transcript/summary would overwrite it with stale state ('failed'
+        rows are fair game — their first recording produced nothing).
+        Also used by the pet to decide whether to show a join prompt.
+        """
+        if meeting.id in self._processed_meetings:
+            return False
+        row = self.store.get_meeting(meeting.id) if self.store else None
+        return not (row and row.get("status") not in ("", None, "failed"))
+
     def _tick(self, meetings):
         """One iteration of the polling loop (factored out for testability).
 
@@ -388,15 +487,7 @@ class MeetingAgent:
         elif meetings and not self.recorder.is_recording:
             meeting = meetings[0]  # Take the first active meeting
 
-            # The DB check makes this survive restarts: _processed_meetings is
-            # memory-only, and re-recording a meeting that already holds a
-            # transcript/summary would overwrite it with stale state ('failed'
-            # rows are fair game — their first recording produced nothing).
-            row = self.store.get_meeting(meeting.id) if self.store else None
-            if meeting.id in self._processed_meetings or (
-                    row and row.get("status") not in ("", None, "failed")):
-                pass
-            else:
+            if self._should_record(meeting):
                 logger.info(f"🎙 Meeting detected: {meeting.title}")
                 logger.info(f"  Platform: {meeting.platform}")
                 logger.info(f"  Ends at: {meeting.end}")
@@ -499,6 +590,27 @@ def test_notion():
 
     except Exception as e:
         logger.error(f"✗ Notion test failed: {e}")
+
+
+def test_fireflies():
+    """Verify the Fireflies API key and that the plan allows direct uploads.
+    Creates no meeting content: the unconfirmed upload URL expires in 1 hour."""
+    from fireflies_pusher import FirefliesPusher, FirefliesError
+
+    if not config.FIREFLIES_API_KEY:
+        logger.error("✗ FIREFLIES_API_KEY is not set in .env")
+        return
+    try:
+        FirefliesPusher().test_connection()
+        logger.info("✓ Fireflies test passed — API key valid, plan allows uploads.")
+    except FirefliesError as e:
+        if e.code == "paid_required":
+            logger.error("✗ Your Fireflies plan does not include API uploads "
+                         "(Pro or higher required).")
+        elif e.code == "feature_disabled":
+            logger.error("✗ Uploads are disabled by your Fireflies workspace admin.")
+        else:
+            logger.error(f"✗ Fireflies test failed: {e}")
 
 
 def install_startup():
@@ -749,6 +861,7 @@ def main():
     parser = argparse.ArgumentParser(description="Invisible Meeting Agent")
     parser.add_argument("--test-audio", action="store_true", help="Test audio recording")
     parser.add_argument("--test-notion", action="store_true", help="Test Notion connection")
+    parser.add_argument("--test-fireflies", action="store_true", help="Test Fireflies API key + plan")
     parser.add_argument("--install-startup", action="store_true", help="Add to Windows startup folder (login only)")
     parser.add_argument("--install-service", action="store_true", help="Register as always-on service (logon + wake + unlock)")
     parser.add_argument("--uninstall-service", action="store_true", help="Remove the always-on scheduled task")
@@ -772,6 +885,10 @@ def main():
 
     if args.test_notion:
         test_notion()
+        return
+
+    if args.test_fireflies:
+        test_fireflies()
         return
 
     if args.install_startup:
