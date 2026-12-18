@@ -242,14 +242,17 @@ class FirefliesPusher:
         return "\n".join(lines)
 
     def wait_for_transcript(self, fireflies_meeting_id: str, timeout: float,
-                            poll_interval: float = 30) -> str | None:
+                            poll_interval: float = 30, abort=None) -> str | None:
         """Poll fetch_transcript until text or timeout; timeout <= 0 means a
-        single immediate attempt."""
+        single immediate attempt. abort() True between polls gives up early
+        (e.g. a new meeting needs the recorder)."""
         deadline = time.monotonic() + timeout
         while True:
             text = self.fetch_transcript(fireflies_meeting_id)
             if text is not None or time.monotonic() >= deadline:
                 return text
+            if abort is not None and abort():
+                return None
             time.sleep(poll_interval)
 
     # ------------------------------------------------------------------

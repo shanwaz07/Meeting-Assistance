@@ -62,6 +62,19 @@ def _safe_id(meeting_id: str) -> str:
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in meeting_id)[:80]
 
 
+def _read_transcript_text(path: Path) -> str:
+    """Read an externally exported transcript leniently: Chorus/Windows
+    exports show up as UTF-16 or cp1252, and a bad byte must never crash
+    the pipeline."""
+    raw = path.read_bytes()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
 def create_recorder(output_dir, chunk_duration):
     """Platform factory: WASAPI loopback on Windows, Core Audio on macOS."""
     if sys.platform == "darwin":
@@ -368,6 +381,20 @@ class MeetingAgent:
         logger.info(f"✓ Recording uploaded to Fireflies: {ff_url}")
         return True
 
+    def _aux_wait_abort(self) -> bool:
+        """True when a new recordable meeting is active: bail out of the
+        Fireflies transcript wait so _tick can start the recorder —
+        back-to-back meetings must never lose audio to a transcript poll."""
+        try:
+            if self.recorder is not None and self.recorder.is_recording:
+                return False
+            if self.calendar is None:
+                return False
+            return any(self._should_record(m)
+                       for m in self.calendar.get_active_meetings())
+        except Exception:
+            return False
+
     def _collect_aux_transcripts(self, meeting_id: str) -> dict[str, str] | None:
         """Gather secondary transcripts before summarization: upload to
         Fireflies and poll its transcript back, and pick up a manually
@@ -385,7 +412,8 @@ class MeetingAgent:
             if ff_id:
                 try:
                     text = self.fireflies.wait_for_transcript(
-                        ff_id, timeout=config.FIREFLIES_TRANSCRIPT_WAIT)
+                        ff_id, timeout=config.FIREFLIES_TRANSCRIPT_WAIT,
+                        abort=self._aux_wait_abort)
                 except Exception as e:
                     logger.warning(f"Fireflies transcript fetch failed: {e}")
                     text = None
@@ -398,7 +426,7 @@ class MeetingAgent:
             drop = config.TRANSCRIPTS_DIR / f"{_safe_id(meeting_id)}.chorus.txt"
             if drop.exists():
                 self.store.set_aux_transcript(
-                    meeting_id, "chorus", drop.read_text(encoding="utf-8"))
+                    meeting_id, "chorus", _read_transcript_text(drop))
                 logger.info(f"Chorus transcript attached from {drop.name}")
 
         row = self.store.get_meeting(meeting_id)
@@ -759,13 +787,16 @@ def attach_chorus(meeting_id: str, file: str, store=None) -> bool:
         if not row:
             logger.error(f"No stored meeting with id {meeting_id}")
             return False
-        if row.get("status") == "published":
+        # A Notion page body is never rewritten on reuse, so any state where
+        # the page may already exist (published, mid-publish, or a stored
+        # page id from a failed publish) would silently drop the new summary.
+        if row.get("status") in ("published", "publishing") or row.get("notion_page_id"):
             logger.error(
-                "Meeting is already published to Notion; its page would not be "
-                "updated. Attach the Chorus transcript before publishing, or "
-                "handle the published page manually.")
+                "A Notion page already exists for this meeting; its body would "
+                "not be updated with the new summary. Attach the Chorus "
+                "transcript before publishing, or handle the page manually.")
             return False
-        text = Path(file).read_text(encoding="utf-8")
+        text = _read_transcript_text(Path(file))
         store.set_aux_transcript(meeting_id, "chorus", text)
         store._conn.execute(
             "UPDATE meetings SET summary_json = '', status = 'transcribed', "
@@ -818,8 +849,12 @@ def retry_failed():
     ok = 0
     for row in incomplete:
         logger.info(f"Retrying: {row['title']} (status: {row['status']})")
-        if agent.process_stored_meeting(row["id"]):
-            ok += 1
+        try:
+            if agent.process_stored_meeting(row["id"]):
+                ok += 1
+        except Exception:
+            # One broken meeting must not stop the rest of the retries.
+            logger.exception(f"Retry failed for {row['id']}")
     logger.info(f"Retry finished: {ok}/{len(incomplete)} now published.")
 
 

@@ -12,7 +12,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from calendar_watcher import Meeting, detect_platform
 from meeting_store import MeetingStore
@@ -445,6 +445,41 @@ class TestAttachChorus(unittest.TestCase):
     def test_attach_chorus_unknown_meeting(self):
         from main import attach_chorus
         self.assertFalse(attach_chorus("nope", str(self.file), store=self.store))
+
+    def test_attach_chorus_existing_page_refuses(self):
+        # A stored notion_page_id means the page body already exists and is
+        # never rewritten on reuse: a new summary would silently not land.
+        from main import attach_chorus
+        m = make_meeting()
+        self.store.upsert_meeting(m, status="recorded")
+        self.store.set_notion_page(m.id, "page123", "https://notion.so/x")
+        self.store.set_status(m.id, "failed", "verify failed")
+        self.assertFalse(attach_chorus(m.id, str(self.file), store=self.store))
+        self.assertEqual(self.store.get_meeting(m.id)["chorus_transcript"], "")
+
+    def test_attach_chorus_utf16_file(self):
+        from main import attach_chorus
+        m = make_meeting()
+        self.store.upsert_meeting(m, status="recorded")
+        f = Path(self.tmp.name) / "chorus16.txt"
+        f.write_bytes("[00:02] C: r\u00e9sum\u00e9".encode("utf-16"))
+        self.assertTrue(attach_chorus(m.id, str(f), store=self.store))
+        self.assertEqual(self.store.get_meeting(m.id)["chorus_transcript"],
+                         "[00:02] C: r\u00e9sum\u00e9")
+
+
+class TestRetryFailed(unittest.TestCase):
+    def test_retry_continues_past_failing_meeting(self):
+        import main as main_mod
+        agent = Mock()
+        agent.store.get_incomplete.return_value = [
+            {"id": "bad", "title": "B", "status": "failed"},
+            {"id": "good", "title": "G", "status": "failed"},
+        ]
+        agent.process_stored_meeting.side_effect = [RuntimeError("boom"), True]
+        with patch.object(main_mod, "MeetingAgent", return_value=agent):
+            main_mod.retry_failed()
+        self.assertEqual(agent.process_stored_meeting.call_count, 2)
 
 
 class TestGptMultiSource(unittest.TestCase):

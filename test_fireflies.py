@@ -163,6 +163,15 @@ class TestTranscriptFetch(unittest.TestCase):
                 self.pusher.wait_for_transcript("ff1", timeout=60, poll_interval=0.01),
                 "[00:01] A: hi")
 
+    def test_wait_for_transcript_aborts(self):
+        with mock.patch.object(self.pusher, "fetch_transcript",
+                               return_value=None) as fetch, \
+             mock.patch("fireflies_pusher.time.sleep"):
+            out = self.pusher.wait_for_transcript(
+                "ff1", timeout=600, poll_interval=1, abort=lambda: True)
+        self.assertIsNone(out)
+        self.assertEqual(fetch.call_count, 1)
+
     def test_wait_zero_timeout_single_attempt(self):
         with mock.patch.object(self.pusher, "fetch_transcript",
                                return_value=None) as fetch:
@@ -232,6 +241,32 @@ class TestPipelineIntegration(unittest.TestCase):
         row = self.agent.store.get_meeting(self.meeting.id)
         self.assertEqual(row["chorus_transcript"], "[00:02] C: chorus view")
         self.assertEqual(row["status"], "published")
+
+    def test_wait_abort_hook_wired(self):
+        self.assertTrue(self.agent.process_stored_meeting(self.meeting.id))
+        kwargs = self.agent.fireflies.wait_for_transcript.call_args.kwargs
+        self.assertEqual(kwargs.get("abort"), self.agent._aux_wait_abort)
+
+    def test_aux_wait_abort_detects_new_meeting(self):
+        self.assertFalse(self.agent._aux_wait_abort())  # no calendar watcher
+        self.agent.calendar = mock.Mock()
+        self.agent.calendar.get_active_meetings.return_value = [
+            make_meeting(mid="next-meeting")]
+        self.assertTrue(self.agent._aux_wait_abort())
+        self.agent.recorder = mock.Mock(is_recording=True)
+        self.assertFalse(self.agent._aux_wait_abort())
+
+    def test_chorus_dropfile_utf16(self):
+        from config import config
+        self.agent.fireflies = None
+        tdir = Path(self.tmp.name) / "transcripts"
+        tdir.mkdir()
+        (tdir / f"{self.meeting.id}.chorus.txt").write_bytes(
+            "[00:02] C: chorus view".encode("utf-16"))
+        with mock.patch.object(config, "TRANSCRIPTS_DIR", tdir):
+            self.assertTrue(self.agent.process_stored_meeting(self.meeting.id))
+        self.assertEqual(self.agent.summarizer.extra,
+                         {"chorus": "[00:02] C: chorus view"})
 
     def test_upload_failure_keeps_meeting_retryable(self):
         self.agent.fireflies.push.side_effect = FirefliesError("outage")
