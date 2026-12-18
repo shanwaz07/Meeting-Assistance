@@ -56,6 +56,37 @@ class TestDetection(unittest.TestCase):
         self.assertEqual(detect_platform("https://us02web.zoom.us/j/99")[0], "zoom")
         self.assertEqual(detect_platform("lunch with sam")[0], "unknown")
 
+    def test_browser_cache_watcher(self):
+        """Browser-synced calendar cache: active events pass, past/malformed
+        events and stale caches are ignored."""
+        import json
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        from calendar_watcher import BrowserCacheCalendarWatcher
+
+        now = datetime.now(timezone.utc)
+        events = [
+            {"id": "ev1", "title": "Standup",
+             "start": (now - timedelta(minutes=5)).isoformat(),
+             "end": (now + timedelta(minutes=25)).isoformat(),
+             "join_url": "https://teams.microsoft.com/l/meetup-join/xyz",
+             "attendees": ["A", "B"], "organizer": "A"},
+            {"id": "ev2", "title": "Yesterday",
+             "start": (now - timedelta(days=1)).isoformat(),
+             "end": (now - timedelta(days=1, minutes=-30)).isoformat()},
+            {"id": "ev3"},  # malformed: no times
+        ]
+        with tempfile.NamedTemporaryFile("w", suffix=".json",
+                                         delete=False) as f:
+            json.dump({"events": events}, f)
+        w = BrowserCacheCalendarWatcher(cache_path=f.name)
+        active = w.get_active_meetings()
+        self.assertEqual([m.id for m in active], ["ev1"])
+        self.assertEqual(active[0].platform, "teams")
+        self.assertEqual(active[0].attendees, ["A", "B"])
+        w.MAX_AGE_HOURS = 0  # stale cache → no meetings
+        self.assertEqual(w.get_active_meetings(), [])
+
 
 class TestMeetingStore(unittest.TestCase):
     def setUp(self):
@@ -90,6 +121,27 @@ class TestMeetingStore(unittest.TestCase):
         self.store.set_notion_url(m.id, "https://notion.so/page")
         self.assertEqual(self.store.get_incomplete(), [])
         self.assertEqual(self.store.get_meeting(m.id)["status"], "published")
+
+    def test_set_aux_transcript_roundtrip(self):
+        m = make_meeting()
+        self.store.upsert_meeting(m, status="recorded")
+        self.store.set_aux_transcript(m.id, "fireflies", "ff text")
+        self.store.set_aux_transcript(m.id, "chorus", "ch text")
+        row = self.store.get_meeting(m.id)
+        self.assertEqual(row["fireflies_transcript"], "ff text")
+        self.assertEqual(row["chorus_transcript"], "ch text")
+        with self.assertRaises(ValueError):
+            self.store.set_aux_transcript(m.id, "evil", "x")
+
+    def test_aux_columns_migrate_old_db(self):
+        # Re-opening an existing DB re-runs migrations; must be idempotent.
+        path = self.store.db_path
+        self.store.close()
+        self.store = MeetingStore(db_path=path)
+        m = make_meeting()
+        self.store.upsert_meeting(m, status="recorded")
+        self.store.set_aux_transcript(m.id, "fireflies", "t")
+        self.assertEqual(self.store.get_meeting(m.id)["fireflies_transcript"], "t")
 
     def test_upsert_is_idempotent(self):
         m = make_meeting()
@@ -475,6 +527,24 @@ class TestNotionPusher(unittest.TestCase):
         self.assertEqual(self.pusher._count_children(toggle),
                          len(_chunk_transcript(transcript)))  # exactly, no dupes
 
+    def test_chunks_respect_utf16_limit(self):
+        """Notion's 2000-char limit counts UTF-16 code units: emoji are 2.
+        A [:2000] slice shipped a 2009-unit chunk and failed publishing."""
+        from notion_pusher import _chunk_transcript
+        transcript = ("word 📢 " * 4000)
+        chunks = _chunk_transcript(transcript)
+        for c in chunks:
+            self.assertLessEqual(len(c.encode("utf-16-le")) // 2, 2000)
+        self.assertEqual("".join(chunks), transcript)  # nothing lost
+
+    def test_chunks_drop_chars_notion_strips(self):
+        """Notion strips zero-width spaces/BOM from stored text, so sending
+        them makes byte-exact verify() fail (real failure: 1991 sent, 1988
+        read back). ZWJ must survive — emoji sequences need it."""
+        from notion_pusher import _chunk_transcript
+        chunks = _chunk_transcript("a​b﻿c 👩‍💻")
+        self.assertEqual("".join(chunks), "abc 👩‍💻")
+
     def test_verify_rejects_wrong_first_chunk(self):
         """Count-only verification passed on wrong content; the spot-check
         must fail a page whose transcript is not this meeting's."""
@@ -523,7 +593,21 @@ class TestNotionPusher(unittest.TestCase):
         self.assertIn("owner: Not specified", text)
         self.assertIn("due: Not specified", text)
         self.assertIn("Attendees: Not specified", text)
-        self.assertIn("Meeting information", text)
+        self.assertIn("Meeting Information", text)
+
+    def test_blocks_follow_meeting_notes_layout(self):
+        """Pages mirror Notion AI meeting notes: Summary → Notes → Meeting
+        Information → Transcript, with themed H3 subsections under Summary."""
+        summary = make_summary(action_items=[{"task": "Do thing"}])
+        blocks = self.pusher._build_blocks(summary, platform="zoom")
+        h1 = [b["heading_1"]["rich_text"][0]["text"]["content"]
+              for b in blocks if b["type"] == "heading_1"]
+        self.assertEqual(h1, ["Summary", "Notes", "Transcript"])
+        h3 = [b["heading_3"]["rich_text"][0]["text"]["content"]
+              for b in blocks if b["type"] == "heading_3"]
+        self.assertEqual(h3[0], "Meeting Overview")
+        self.assertIn("Action Items", h3)
+        self.assertIn("Meeting Information", h3)
 
 
 class _StubRecorder:

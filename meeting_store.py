@@ -47,7 +47,15 @@ _MIGRATIONS = [
     "ALTER TABLE meetings ADD COLUMN unresolved_questions TEXT DEFAULT '[]'",
     "ALTER TABLE meetings ADD COLUMN risks_blockers TEXT DEFAULT '[]'",
     "ALTER TABLE meetings ADD COLUMN notion_page_id TEXT DEFAULT ''",
+    "ALTER TABLE meetings ADD COLUMN fireflies_meeting_id TEXT DEFAULT ''",
+    "ALTER TABLE meetings ADD COLUMN fireflies_url TEXT DEFAULT ''",
+    "ALTER TABLE meetings ADD COLUMN fireflies_transcript TEXT DEFAULT ''",
+    "ALTER TABLE meetings ADD COLUMN chorus_transcript TEXT DEFAULT ''",
 ]
+
+# Secondary transcript sources (column name is interpolated into SQL, so
+# this whitelist is the injection guard).
+AUX_TRANSCRIPT_SOURCES = ("fireflies", "chorus")
 
 
 class MeetingStore:
@@ -232,6 +240,24 @@ class MeetingStore:
         self._conn.execute(
             "UPDATE meetings SET notion_page_id = ?, notion_url = ? WHERE id = ?",
             (page_id, url, meeting_id),
+        )
+        self._conn.commit()
+
+    def set_aux_transcript(self, meeting_id: str, source: str, text: str) -> None:
+        """Store a secondary transcript ('fireflies' or 'chorus')."""
+        if source not in AUX_TRANSCRIPT_SOURCES:
+            raise ValueError(f"unknown transcript source: {source!r}")
+        self._conn.execute(
+            f"UPDATE meetings SET {source}_transcript = ? WHERE id = ?",
+            (text, meeting_id),
+        )
+        self._conn.commit()
+
+    def set_fireflies(self, meeting_id: str, fireflies_id: str, url: str) -> None:
+        """Record a successful Fireflies upload (makes retries skip it)."""
+        self._conn.execute(
+            "UPDATE meetings SET fireflies_meeting_id = ?, fireflies_url = ? WHERE id = ?",
+            (fireflies_id, url, meeting_id),
         )
         self._conn.commit()
 
