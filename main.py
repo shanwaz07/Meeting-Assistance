@@ -745,6 +745,40 @@ def uninstall_service():
     logger.info("Meeting Agent will no longer auto-start.")
 
 
+def attach_chorus(meeting_id: str, file: str, store=None) -> bool:
+    """Attach a manually exported Chorus transcript to a stored meeting and
+    queue it for re-summarization (--retry-failed). Refuses published
+    meetings: the Notion page body is never rewritten on reuse, so a new
+    summary would not reach the page."""
+    from meeting_store import MeetingStore
+
+    own_store = store is None
+    store = store or MeetingStore(db_path=str(config.DB_PATH))
+    try:
+        row = store.get_meeting(meeting_id)
+        if not row:
+            logger.error(f"No stored meeting with id {meeting_id}")
+            return False
+        if row.get("status") == "published":
+            logger.error(
+                "Meeting is already published to Notion; its page would not be "
+                "updated. Attach the Chorus transcript before publishing, or "
+                "handle the published page manually.")
+            return False
+        text = Path(file).read_text(encoding="utf-8")
+        store.set_aux_transcript(meeting_id, "chorus", text)
+        store._conn.execute(
+            "UPDATE meetings SET summary_json = '', status = 'transcribed', "
+            "error = '' WHERE id = ?", (meeting_id,))
+        store._conn.commit()
+        logger.info("Chorus transcript attached — regenerate the summary with: "
+                    "python main.py --retry-failed")
+        return True
+    finally:
+        if own_store:
+            store.close()
+
+
 def show_status():
     """Print recent meetings and their pipeline states."""
     from meeting_store import MeetingStore
@@ -869,7 +903,14 @@ def main():
     parser.add_argument("--backfill-db", action="store_true", help="Import existing Notion pages into local SQLite")
     parser.add_argument("--status", action="store_true", help="Show recent meetings and pipeline states")
     parser.add_argument("--retry-failed", action="store_true", help="Resume incomplete/failed meetings")
+    parser.add_argument("--attach-chorus", nargs=2, metavar=("MEETING_ID", "FILE"),
+                        help="Attach an exported Chorus transcript to a meeting "
+                             "and queue it for re-summarization")
     args = parser.parse_args()
+
+    if args.attach_chorus:
+        ok = attach_chorus(*args.attach_chorus)
+        sys.exit(0 if ok else 1)
 
     if args.status:
         show_status()

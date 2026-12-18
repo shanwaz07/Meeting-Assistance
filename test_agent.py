@@ -409,6 +409,44 @@ class TestOrcaSummarizer(unittest.TestCase):
             s.summarize("[00:01] hello", "T", transcript_path=__file__)
 
 
+class TestAttachChorus(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = MeetingStore(db_path=str(Path(self.tmp.name) / "t.db"))
+        self.file = Path(self.tmp.name) / "chorus.txt"
+        self.file.write_text("[00:02] C: chorus view", encoding="utf-8")
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_attach_chorus_resets_summary(self):
+        from main import attach_chorus
+        m = make_meeting()
+        self.store.upsert_meeting(m, status="recorded")
+        self.store.set_transcript(m.id, "[00:01] hello", "")
+        self.store.save_summary(m.id, make_summary())
+        self.assertTrue(attach_chorus(m.id, str(self.file), store=self.store))
+        row = self.store.get_meeting(m.id)
+        self.assertEqual(row["chorus_transcript"], "[00:02] C: chorus view")
+        self.assertEqual(row["summary_json"], "")
+        self.assertEqual(row["status"], "transcribed")
+
+    def test_attach_chorus_published_refuses(self):
+        from main import attach_chorus
+        m = make_meeting()
+        self.store.upsert_meeting(m, status="recorded")
+        self.store.set_notion_url(m.id, "https://notion.so/x")
+        self.assertFalse(attach_chorus(m.id, str(self.file), store=self.store))
+        row = self.store.get_meeting(m.id)
+        self.assertEqual(row["chorus_transcript"], "")
+        self.assertEqual(row["status"], "published")
+
+    def test_attach_chorus_unknown_meeting(self):
+        from main import attach_chorus
+        self.assertFalse(attach_chorus("nope", str(self.file), store=self.store))
+
+
 class TestGptMultiSource(unittest.TestCase):
     def test_gpt_fallback_bounds_prompt(self):
         from transcriber import Summarizer
